@@ -2,36 +2,51 @@
 <html lang="pt-BR">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>telinha</title>
 <style>
   :root { color-scheme: dark; }
   * { box-sizing: border-box; }
-  html, body { margin: 0; height: 100%; background: #000; color: #eee;
-    font: 14px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; overflow: hidden; }
-  #stage { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; }
-  canvas { max-width: 100%; max-height: 100%; display: block; }
-  #bar { position: fixed; left: 50%; bottom: 16px; transform: translateX(-50%);
-    display: flex; gap: 8px; align-items: center; padding: 8px 10px; border-radius: 12px;
-    background: rgba(20,20,20,.8); backdrop-filter: blur(8px); transition: opacity .3s;
-    max-width: calc(100% - 32px); }
-  body.idle #bar { opacity: 0; }
-  button { background: #2a2a2a; color: #eee; border: 1px solid #444; border-radius: 8px;
+  [hidden] { display: none !important; }
+  html, body { margin: 0; width: 100%; height: 100%; height: 100dvh; background: #000; color: #eee;
+    font: 14px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; overflow: hidden;
+    touch-action: manipulation; }
+  #stage { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
+    padding: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px)
+             env(safe-area-inset-bottom, 0px) env(safe-area-inset-left, 0px); }
+  canvas { width: 100%; height: 100%; object-fit: contain; display: block; }
+  #bar { position: fixed; left: 50%; bottom: calc(16px + env(safe-area-inset-bottom, 0px));
+    transform: translateX(-50%); display: flex; flex-wrap: nowrap; gap: 8px; align-items: center;
+    padding: 8px 10px; border-radius: 12px; background: rgba(20,20,20,.82);
+    backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); transition: opacity .3s;
+    max-width: calc(100vw - 24px - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px)); }
+  body.idle #bar { opacity: 0; pointer-events: none; }
+  button { flex: 0 0 auto; background: #2a2a2a; color: #eee; border: 1px solid #444; border-radius: 8px;
     padding: 6px 12px; font: inherit; cursor: pointer; white-space: nowrap; }
   button:hover { background: #383838; }
   button.primary { background: #2563eb; border-color: #2563eb; }
-  #status { opacity: .75; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  #status .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%;
-    background: #888; margin-right: 6px; vertical-align: middle; }
+  #status { display: flex; align-items: center; gap: 6px; min-width: 0; flex: 0 1 auto; opacity: .85; }
+  #status .dot { flex: 0 0 auto; display: inline-block; width: 8px; height: 8px; border-radius: 50%;
+    background: #888; }
+  #statusText { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   #status.live .dot { background: #22c55e; }
   #status.off .dot { background: #ef4444; }
   #msg { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
-    text-align: center; padding: 16px; opacity: .7; pointer-events: none; }
+    text-align: center; padding: 16px; pointer-events: none; }
+  #msg span { padding: 10px 16px; border-radius: 10px; background: rgba(15,15,15,.82);
+    backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px); color: rgba(238,238,238,.88);
+    max-width: min(420px, calc(100vw - 32px)); }
+  @media (max-width: 560px) {
+    #bar { flex-wrap: wrap; justify-content: center; gap: 6px; padding: 8px;
+      bottom: calc(12px + env(safe-area-inset-bottom, 0px)); }
+    #status { flex: 1 1 100%; justify-content: center; font-size: 13px; }
+    button { padding: 8px 12px; font-size: 13px; }
+  }
 </style>
 </head>
 <body>
 <div id="stage"><canvas id="screen"></canvas></div>
-<div id="msg">Conectando…</div>
+<div id="msg"><span id="msgText">Conectando…</span></div>
 <div id="bar">
   <span id="status"><span class="dot"></span><span id="statusText">conectando</span></span>
   <button id="sound" class="primary" hidden>🔊 Ativar som</button>
@@ -40,17 +55,23 @@
 <script>
 (() => {
   const token = new URLSearchParams(location.search).get("t") || "";
+  const stage = document.getElementById("stage");
   const canvas = document.getElementById("screen");
   const ctx2d = canvas.getContext("2d");
   const msg = document.getElementById("msg");
+  const msgText = document.getElementById("msgText");
+  const bar = document.getElementById("bar");
   const statusEl = document.getElementById("status");
   const statusText = document.getElementById("statusText");
   const soundBtn = document.getElementById("sound");
+  const fullBtn = document.getElementById("full");
 
   let audioCfg = null, audioCtx = null, nextTime = 0, muted = true;
-  let decoding = false, pendingFrame = null, frames = 0, ended = false;
+  let decoding = false, pendingFrame = null, frames = 0, reconnectTimer = null;
 
   function setStatus(cls, text) { statusEl.className = cls; statusText.textContent = text; }
+  function showMsg(text) { msgText.textContent = text; msg.hidden = false; }
+  function hideMsg() { msg.hidden = true; }
 
   // ---------- vídeo ----------
   async function showFrame(buf) {
@@ -64,7 +85,7 @@
       ctx2d.drawImage(bmp, 0, 0);
       bmp.close();
       frames++;
-      msg.hidden = true;
+      hideMsg();
     } catch (e) { /* quadro corrompido: ignora */ }
     decoding = false;
     if (pendingFrame) { const f = pendingFrame; pendingFrame = null; showFrame(f); }
@@ -110,11 +131,20 @@
   }
 
   // ---------- conexão ----------
+  function scheduleReconnect() {
+    if (reconnectTimer) return;
+    reconnectTimer = setTimeout(() => { reconnectTimer = null; connect(); }, 2000);
+  }
+
   function connect() {
     const proto = location.protocol === "https:" ? "wss" : "ws";
     const ws = new WebSocket(`${proto}://${location.host}/ws?t=${encodeURIComponent(token)}`);
     ws.binaryType = "arraybuffer";
-    ws.onopen = () => setStatus("live", "ao vivo");
+    ws.onopen = () => {
+      setStatus("live", "ao vivo");
+      if (frames > 0) hideMsg();
+      else showMsg("Aguardando vídeo…");
+    };
     ws.onmessage = (ev) => {
       if (typeof ev.data === "string") {
         const hello = JSON.parse(ev.data);
@@ -129,28 +159,50 @@
       if (tag === 1) showFrame(body);
       else if (tag === 2) playAudio(body);
     };
+    ws.onerror = () => ws.close();
     ws.onclose = () => {
       setStatus("off", "desconectado");
-      if (frames === 0 && !ended) { msg.hidden = false; msg.textContent = "Não foi possível conectar. Tentando de novo…"; }
-      else { msg.hidden = false; msg.textContent = "A transmissão foi encerrada ou caiu. Tentando reconectar…"; }
-      setTimeout(connect, 2000);
+      if (frames === 0) showMsg("Não foi possível conectar. Tentando de novo…");
+      else showMsg("A transmissão foi encerrada ou caiu. Tentando reconectar…");
+      scheduleReconnect();
     };
   }
   connect();
 
   // ---------- UI ----------
-  document.getElementById("full").onclick = () => {
-    if (document.fullscreenElement) document.exitFullscreen();
-    else document.documentElement.requestFullscreen();
-  };
-  let idleTimer;
+  const root = document.documentElement;
+  const canFullscreen = !!(root.requestFullscreen || root.webkitRequestFullscreen);
+  if (!canFullscreen) {
+    fullBtn.hidden = true;
+  } else {
+    function isFull() { return !!(document.fullscreenElement || document.webkitFullscreenElement); }
+    function syncFullLabel() { fullBtn.textContent = isFull() ? "⛶ Sair" : "⛶ Tela cheia"; }
+    fullBtn.onclick = () => {
+      if (isFull()) (document.exitFullscreen || document.webkitExitFullscreen).call(document);
+      else (root.requestFullscreen || root.webkitRequestFullscreen).call(root);
+    };
+    document.addEventListener("fullscreenchange", syncFullLabel);
+    document.addEventListener("webkitfullscreenchange", syncFullLabel);
+  }
+
+  let idleTimer = null, barHovered = false;
+  function scheduleHide() {
+    clearTimeout(idleTimer);
+    if (!barHovered) idleTimer = setTimeout(() => document.body.classList.add("idle"), 3000);
+  }
   function wake() {
     document.body.classList.remove("idle");
-    clearTimeout(idleTimer);
-    idleTimer = setTimeout(() => document.body.classList.add("idle"), 3000);
+    scheduleHide();
   }
-  addEventListener("mousemove", wake);
-  addEventListener("touchstart", wake);
+  bar.addEventListener("mouseenter", () => { barHovered = true; clearTimeout(idleTimer); });
+  bar.addEventListener("mouseleave", () => { barHovered = false; scheduleHide(); });
+  bar.addEventListener("pointerdown", wake);
+  stage.addEventListener("click", () => {
+    if (document.body.classList.contains("idle")) wake();
+    else { clearTimeout(idleTimer); document.body.classList.add("idle"); }
+  });
+  addEventListener("pointermove", (e) => { if (e.pointerType === "mouse") wake(); });
+  addEventListener("keydown", wake);
   wake();
 })();
 </script>

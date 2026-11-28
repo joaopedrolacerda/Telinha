@@ -1,4 +1,4 @@
-# Gera o instalador MSI do telinha.
+﻿# Gera o instalador MSI do telinha.
 # Uso (na raiz do projeto):  .\installer\build-msi.ps1
 #
 # Requisitos: os mesmos do build.ps1, mais
@@ -12,7 +12,12 @@ Set-Location $root
 if (-not $env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR = "$env:LOCALAPPDATA\telinha-build" }
 & "$root\build.ps1"
 if ($LASTEXITCODE -ne 0) { throw "falha ao compilar" }
-$bin = "$env:CARGO_TARGET_DIR\x86_64-pc-windows-gnullvm\release"
+$bin = @(
+    "$env:CARGO_TARGET_DIR\x86_64-pc-windows-gnullvm\release"
+    "$env:CARGO_TARGET_DIR\x86_64-pc-windows-gnu\release"
+) | Where-Object { Test-Path "$_\telinha.exe" } |
+    Sort-Object { (Get-Item "$_\telinha.exe").LastWriteTime } -Descending |
+    Select-Object -First 1
 
 # 2. Junta os arquivos do instalador
 $stage = "$env:CARGO_TARGET_DIR\msi-stage"

@@ -86,7 +86,7 @@ impl Session {
         if let Some(source) = cfg.audio.clone() {
             let what = match &source {
                 AudioSource::System => "todo o som do PC".to_string(),
-                AudioSource::Processes { pids, .. } => {
+                AudioSource::Processes { pids } => {
                     let mut names: Vec<String> = pids.iter().filter_map(|p| audio::process_name(*p)).collect();
                     names.sort();
                     names.dedup();

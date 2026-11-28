@@ -274,7 +274,7 @@ impl App {
             match self.s.audio_mode {
                 AudioMode::System => Some(AudioSource::System),
                 AudioMode::SharedApp => match (self.s.share_window, source.pid) {
-                    (true, Some(pid)) => Some(AudioSource::Processes { pids: vec![pid], include_tree: true }),
+                    (true, Some(pid)) => Some(AudioSource::Processes { pids: vec![pid] }),
                     _ => Some(AudioSource::System),
                 },
                 AudioMode::Apps => {
@@ -291,7 +291,7 @@ impl App {
                         );
                         return;
                     }
-                    Some(AudioSource::Processes { pids, include_tree: false })
+                    Some(AudioSource::Processes { pids })
                 }
             }
         };
@@ -366,7 +366,7 @@ impl App {
 
     fn header(&self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.label(bold("telinha", 28.0));
+            ui.label(bold("telinha", 26.0));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let (text, color) = match &self.state {
                     State::Idle => ("PARADO", MUTED),
@@ -383,18 +383,18 @@ impl App {
                     });
             });
         });
-        ui.label(muted("Compartilhe sua tela por um link temporário"));
+        ui.add(egui::Label::new(muted("Compartilhe sua tela por um link temporário")).wrap());
     }
 
     fn source_card(&mut self, ui: &mut egui::Ui) {
         card(ui, "O que compartilhar", |ui| {
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut self.s.share_window, false, "Tela inteira");
-                ui.selectable_value(&mut self.s.share_window, true, "Aplicativo");
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("⟳").on_hover_text("Atualizar lista").clicked() {
-                        self.refresh_sources();
-                    }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("⟳").on_hover_text("Atualizar lista").clicked() {
+                    self.refresh_sources();
+                }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true), |ui| {
+                    ui.selectable_value(&mut self.s.share_window, false, "Tela inteira");
+                    ui.selectable_value(&mut self.s.share_window, true, "Aplicativo");
                 });
             });
 
@@ -404,16 +404,19 @@ impl App {
                 (&self.monitors, &mut self.sel_monitor)
             };
             if list.is_empty() {
-                ui.label(muted(if self.s.share_window {
-                    "Nenhuma janela visível. Abra o aplicativo (não minimizado) e clique em ⟳."
-                } else {
-                    "Nenhuma tela encontrada."
-                }));
+                ui.add(
+                    egui::Label::new(muted(if self.s.share_window {
+                        "Nenhuma janela visível. Abra o aplicativo (não minimizado) e clique em ⟳."
+                    } else {
+                        "Nenhuma tela encontrada."
+                    }))
+                    .wrap(),
+                );
                 return;
             }
             *sel = (*sel).min(list.len() - 1);
             egui::ComboBox::from_id_salt(("fonte", self.s.share_window))
-                .width(ui.available_width())
+                .width(ui.available_width().max(120.0))
                 .truncate()
                 .selected_text(&list[*sel].name)
                 .show_ui(ui, |ui| {
@@ -440,33 +443,38 @@ impl App {
                     return;
                 }
                 ui.radio_value(&mut self.s.audio_mode, AudioMode::System, "Todo o som do PC");
-                ui.horizontal(|ui| {
-                    ui.radio_value(&mut self.s.audio_mode, AudioMode::SharedApp, "Só o som do aplicativo compartilhado");
-                });
+                ui.radio_value(&mut self.s.audio_mode, AudioMode::SharedApp, "Só o som do aplicativo compartilhado");
                 if self.s.audio_mode == AudioMode::SharedApp && !self.s.share_window {
                     ui.indent("sharedapp", |ui| {
-                        ui.label(muted("Compartilhando a tela inteira: vai todo o som do PC."));
+                        ui.add(egui::Label::new(muted("Compartilhando a tela inteira: vai todo o som do PC.")).wrap());
                     });
                 }
-                ui.horizontal(|ui| {
-                    ui.radio_value(&mut self.s.audio_mode, AudioMode::Apps, "Escolher aplicativos");
-                    if self.s.audio_mode == AudioMode::Apps {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button("⟳").on_hover_text("Atualizar lista de aplicativos com som").clicked() {
-                                self.audio_apps = audio::list_audio_apps();
-                            }
-                        });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if self.s.audio_mode == AudioMode::Apps
+                        && ui.button("⟳").on_hover_text("Atualizar lista de aplicativos com som").clicked()
+                    {
+                        self.audio_apps = audio::list_audio_apps();
                     }
+                    ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                        if ui.radio_value(&mut self.s.audio_mode, AudioMode::Apps, "Escolher aplicativos").changed() {
+                            self.audio_apps = audio::list_audio_apps();
+                        }
+                    });
                 });
                 if self.s.audio_mode == AudioMode::Apps {
                     egui::Frame::new().fill(FIELD).corner_radius(8).inner_margin(10).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         if self.audio_apps.is_empty() {
-                            ui.label(muted("Nenhum aplicativo com som aberto. Toque algo e clique em ⟳."));
+                            ui.add(
+                                egui::Label::new(muted(
+                                    "Nenhum aplicativo com som aberto. Toque algo e clique em ⟳.",
+                                ))
+                                .wrap(),
+                            );
                         }
                         for app in &self.audio_apps {
                             let mut on = self.s.audio_apps.iter().any(|n| n.eq_ignore_ascii_case(&app.name));
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 if ui.checkbox(&mut on, &app.name).changed() {
                                     self.s.audio_apps.retain(|n| !n.eq_ignore_ascii_case(&app.name));
                                     if on {
@@ -486,16 +494,24 @@ impl App {
                 return;
             }
             ui.add_space(2.0);
-            ui.horizontal(|ui| {
-                let muted_now = self.audio_control.muted();
-                let (icon, tip) = if muted_now { ("🔇", "Ativar o som") } else { ("🔊", "Silenciar a transmissão") };
-                if ui.add(egui::Button::new(RichText::new(icon).size(16.0)).min_size(Vec2::new(36.0, 30.0))).on_hover_text(tip).clicked() {
-                    self.audio_control.set_muted(!muted_now);
-                }
-                ui.label("Volume");
-                if ui.add(egui::Slider::new(&mut self.s.volume, 0..=200).suffix("%")).changed() {
-                    self.audio_control.set_gain(self.s.volume as f32 / 100.0);
-                }
+            let slider_w = (ui.available_width() - 175.0).clamp(70.0, 260.0);
+            ui.scope(|ui| {
+                ui.spacing_mut().slider_width = slider_w;
+                ui.horizontal_wrapped(|ui| {
+                    let muted_now = self.audio_control.muted();
+                    let (icon, tip) = if muted_now { ("🔇", "Ativar o som") } else { ("🔊", "Silenciar a transmissão") };
+                    if ui
+                        .add(egui::Button::new(RichText::new(icon).size(16.0)).min_size(Vec2::new(36.0, 30.0)))
+                        .on_hover_text(tip)
+                        .clicked()
+                    {
+                        self.audio_control.set_muted(!muted_now);
+                    }
+                    ui.label("Volume");
+                    if ui.add(egui::Slider::new(&mut self.s.volume, 0..=200).suffix("%")).changed() {
+                        self.audio_control.set_gain(self.s.volume as f32 / 100.0);
+                    }
+                });
             });
             if live_audio {
                 let peak = self.audio_control.take_peak();
@@ -508,46 +524,81 @@ impl App {
                 };
                 ui.add(egui::ProgressBar::new(peak.sqrt()).desired_height(6.0).fill(color));
             }
-            ui.label(muted("O volume vale para quem assiste e pode ser mudado ao vivo."));
+            ui.add(egui::Label::new(muted("O volume vale para quem assiste e pode ser mudado ao vivo.")).wrap());
         });
     }
 
     fn video_card(&mut self, ui: &mut egui::Ui) {
         card(ui, "Vídeo", |ui| {
-            egui::Grid::new("video").num_columns(2).spacing([16.0, 10.0]).show(ui, |ui| {
+            let avail = ui.available_width();
+            let current = RESOLUTIONS
+                .iter()
+                .find(|(w, _)| *w == self.s.max_width)
+                .map(|(_, l)| *l)
+                .unwrap_or("Personalizada");
+
+            if avail < 310.0 {
                 ui.label("Quadros/s");
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     for fps in [15, 30, 60] {
                         ui.selectable_value(&mut self.s.fps, fps, format!("{fps}"));
                     }
                 });
-                ui.end_row();
 
                 ui.label("Resolução");
-                let current = RESOLUTIONS
-                    .iter()
-                    .find(|(w, _)| *w == self.s.max_width)
-                    .map(|(_, l)| *l)
-                    .unwrap_or("Personalizada");
-                egui::ComboBox::from_id_salt("res").selected_text(current).width(180.0).show_ui(ui, |ui| {
-                    for (w, label) in RESOLUTIONS {
-                        ui.selectable_value(&mut self.s.max_width, *w, *label);
-                    }
-                });
-                ui.end_row();
+                egui::ComboBox::from_id_salt("res")
+                    .selected_text(current)
+                    .width(ui.available_width().max(120.0))
+                    .show_ui(ui, |ui| {
+                        for (w, label) in RESOLUTIONS {
+                            ui.selectable_value(&mut self.s.max_width, *w, *label);
+                        }
+                    });
 
                 ui.label("Qualidade");
-                ui.add(egui::Slider::new(&mut self.s.quality, 20..=95).suffix("%"));
-                ui.end_row();
-            });
+                ui.scope(|ui| {
+                    ui.spacing_mut().slider_width = (avail - 75.0).clamp(80.0, 220.0);
+                    ui.add(egui::Slider::new(&mut self.s.quality, 20..=95).suffix("%"));
+                });
+            } else {
+                let combo_w = (avail - 105.0).clamp(140.0, 240.0);
+                let slider_w = (avail - 175.0).clamp(90.0, 240.0);
+                ui.scope(|ui| {
+                    ui.spacing_mut().slider_width = slider_w;
+                    egui::Grid::new("video").num_columns(2).spacing([14.0, 10.0]).show(ui, |ui| {
+                        ui.label("Quadros/s");
+                        ui.horizontal(|ui| {
+                            for fps in [15, 30, 60] {
+                                ui.selectable_value(&mut self.s.fps, fps, format!("{fps}"));
+                            }
+                        });
+                        ui.end_row();
+
+                        ui.label("Resolução");
+                        egui::ComboBox::from_id_salt("res").selected_text(current).width(combo_w).show_ui(ui, |ui| {
+                            for (w, label) in RESOLUTIONS {
+                                ui.selectable_value(&mut self.s.max_width, *w, *label);
+                            }
+                        });
+                        ui.end_row();
+
+                        ui.label("Qualidade");
+                        ui.add(egui::Slider::new(&mut self.s.quality, 20..=95).suffix("%"));
+                        ui.end_row();
+                    });
+                });
+            }
 
             let source_w = self.selected().map(|s| s.width).unwrap_or(1920);
             let mbps = estimate_mbps(&self.s, source_w);
             let color = if mbps > 40.0 { WARN } else { MUTED };
-            ui.label(
-                RichText::new(format!("≈ {mbps:.0} Mbit/s por espectador (estimativa, sai do seu upload)"))
-                    .color(color)
-                    .size(13.0),
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!("≈ {mbps:.0} Mbit/s por espectador (estimativa, sai do seu upload)"))
+                        .color(color)
+                        .size(13.0),
+                )
+                .wrap(),
             );
         });
     }
@@ -555,26 +606,29 @@ impl App {
     fn link_card(&mut self, ui: &mut egui::Ui) {
         card(ui, "Link", |ui| {
             ui.checkbox(&mut self.s.tunnel, "Link público pelo Cloudflare");
-            ui.label(muted(if self.s.tunnel {
-                "Gera um endereço https://….trycloudflare.com que some quando você parar."
-            } else {
-                "Só neste PC (http://127.0.0.1), útil para testar."
-            }));
-            ui.horizontal(|ui| {
+            ui.add(
+                egui::Label::new(muted(if self.s.tunnel {
+                    "Gera um endereço https://….trycloudflare.com que some quando você parar."
+                } else {
+                    "Só neste PC (http://127.0.0.1), útil para testar."
+                }))
+                .wrap(),
+            );
+            ui.horizontal_wrapped(|ui| {
                 ui.checkbox(&mut self.s.auto_stop, "Derrubar sozinho após");
                 ui.add_enabled(
                     self.s.auto_stop,
                     egui::DragValue::new(&mut self.s.minutes).range(1..=600).suffix(" min"),
                 );
             });
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label("Porta local");
                 ui.add(egui::DragValue::new(&mut self.s.port).range(1024..=65535));
             });
         });
     }
 
-    fn live_card(&mut self, ui: &mut egui::Ui) {
+    fn live_card(&mut self, ui: &mut egui::Ui, max_preview_h: f32) {
         let State::Running { session, since } = &self.state else { return };
         let (url, viewers, elapsed) = (session.share_url().to_string(), session.viewers.load(Ordering::Relaxed), since.elapsed());
         let is_public = session.public_url.is_some();
@@ -587,16 +641,16 @@ impl App {
             .inner_margin(16)
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(bold("● AO VIVO", 14.0).color(LIVE));
                     ui.label(muted(format!(
-                        "{}  ·  {} assistindo  ·  {:02}:{:02}",
-                        session.source_name,
+                        "{} assistindo  ·  {:02}:{:02}",
                         viewers,
                         elapsed.as_secs() / 60,
                         elapsed.as_secs() % 60
                     )));
                 });
+                ui.add(egui::Label::new(muted(&session.source_name)).wrap());
                 if self.s.auto_stop {
                     let left = (self.s.minutes as u64 * 60).saturating_sub(elapsed.as_secs());
                     ui.label(muted(format!("O link cai em {:02}:{:02}", left / 60, left % 60)));
@@ -609,10 +663,10 @@ impl App {
                     ui.add(egui::Label::new(RichText::new(&url).monospace().color(TEXT)).wrap().selectable(true));
                 });
 
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     let copied = self.copied_at.is_some_and(|t| t.elapsed() < Duration::from_millis(1500));
                     let label = if copied { "Copiado!" } else { "Copiar link" };
-                    if ui.add(egui::Button::new(bold(label, 14.0)).fill(ACCENT).min_size(Vec2::new(140.0, 32.0))).clicked() {
+                    if ui.add(egui::Button::new(bold(label, 14.0)).fill(ACCENT).min_size(Vec2::new(130.0, 32.0))).clicked() {
                         ui.ctx().copy_text(url.clone());
                         self.copied_at = Some(Instant::now());
                     }
@@ -625,13 +679,20 @@ impl App {
                     ui.add_space(6.0);
                     ui.label(muted("Prévia"));
                     let size = tex.size_vec2();
-                    let w = ui.available_width();
-                    let h = w * size.y / size.x.max(1.0);
-                    ui.add(
-                        egui::Image::new(egui::load::SizedTexture::from_handle(tex))
-                            .fit_to_exact_size(Vec2::new(w, h))
-                            .corner_radius(8),
-                    );
+                    let aspect = size.x.max(1.0) / size.y.max(1.0);
+                    let max_w = ui.available_width();
+                    let (mut w, mut h) = (max_w, max_w / aspect);
+                    if h > max_preview_h {
+                        h = max_preview_h;
+                        w = (h * aspect).min(max_w);
+                    }
+                    ui.vertical_centered(|ui| {
+                        ui.add(
+                            egui::Image::new(egui::load::SizedTexture::from_handle(tex))
+                                .fit_to_exact_size(Vec2::new(w, h))
+                                .corner_radius(8),
+                        );
+                    });
                 }
 
                 ui.add_space(6.0);
@@ -650,39 +711,7 @@ impl App {
         }
     }
 
-    fn content(&mut self, ui: &mut egui::Ui) {
-        self.header(ui);
-        ui.add_space(8.0);
-
-        if let Some(err) = self.error.clone() {
-            egui::Frame::new()
-                .fill(DANGER.gamma_multiply(0.15))
-                .stroke(Stroke::new(1.0, DANGER.gamma_multiply(0.6)))
-                .corner_radius(10)
-                .inner_margin(12)
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        ui.add(egui::Label::new(RichText::new(format!("⚠  {err}")).color(TEXT)).wrap());
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                            if ui.small_button("✕").clicked() {
-                                self.error = None;
-                            }
-                        });
-                    });
-                });
-        }
-
-        self.live_card(ui);
-
-        let idle = matches!(self.state, State::Idle);
-        ui.add_enabled_ui(idle, |ui| self.source_card(ui));
-        self.audio_card(ui, idle); // volume fica ativo ao vivo
-        ui.add_enabled_ui(idle, |ui| {
-            self.video_card(ui);
-            self.link_card(ui);
-        });
-
+    fn action_bar(&mut self, ui: &mut egui::Ui) {
         match &self.state {
             State::Idle => {
                 ui.add_space(4.0);
@@ -698,12 +727,96 @@ impl App {
             }
             State::Starting(_) => {
                 ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(if self.s.tunnel { "Abrindo túnel no Cloudflare…" } else { "Iniciando…" });
-                });
+                let mut cancel = false;
+                egui::Frame::new()
+                    .fill(CARD)
+                    .stroke(Stroke::new(1.0, BORDER))
+                    .corner_radius(10)
+                    .inner_margin(12)
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("Cancelar").clicked() {
+                                cancel = true;
+                            }
+                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true), |ui| {
+                                ui.spinner();
+                                ui.add(
+                                    egui::Label::new(if self.s.tunnel {
+                                        "Abrindo túnel no Cloudflare…"
+                                    } else {
+                                        "Iniciando…"
+                                    })
+                                    .wrap(),
+                                );
+                            });
+                        });
+                    });
+                if cancel {
+                    self.stop();
+                }
             }
             State::Running { .. } => {}
+        }
+    }
+
+    fn content(&mut self, ui: &mut egui::Ui, viewport_h: f32) {
+        self.header(ui);
+        ui.add_space(8.0);
+
+        if let Some(err) = self.error.clone() {
+            egui::Frame::new()
+                .fill(DANGER.gamma_multiply(0.15))
+                .stroke(Stroke::new(1.0, DANGER.gamma_multiply(0.6)))
+                .corner_radius(10)
+                .inner_margin(12)
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                        if ui.small_button("✕").clicked() {
+                            self.error = None;
+                        }
+                        ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                            ui.add(egui::Label::new(RichText::new(format!("⚠  {err}")).color(TEXT)).wrap());
+                        });
+                    });
+                });
+        }
+
+        let idle = matches!(self.state, State::Idle);
+        let running = matches!(self.state, State::Running { .. });
+        let wide = ui.available_width() >= 740.0;
+        let max_preview_h = (viewport_h * 0.36).clamp(160.0, 360.0);
+
+        if wide {
+            ui.columns(2, |cols| {
+                if running {
+                    self.live_card(&mut cols[0], max_preview_h);
+                    cols[1].add_enabled_ui(idle, |ui| self.source_card(ui));
+                    self.audio_card(&mut cols[1], idle);
+                    cols[1].add_enabled_ui(idle, |ui| {
+                        self.video_card(ui);
+                        self.link_card(ui);
+                    });
+                } else {
+                    cols[0].add_enabled_ui(idle, |ui| self.source_card(ui));
+                    self.audio_card(&mut cols[0], idle);
+                    cols[1].add_enabled_ui(idle, |ui| {
+                        self.video_card(ui);
+                        self.link_card(ui);
+                    });
+                    self.action_bar(&mut cols[1]);
+                }
+            });
+        } else {
+            self.live_card(ui, max_preview_h);
+            ui.add_enabled_ui(idle, |ui| self.source_card(ui));
+            self.audio_card(ui, idle); // volume fica ativo ao vivo
+            ui.add_enabled_ui(idle, |ui| {
+                self.video_card(ui);
+                self.link_card(ui);
+            });
+            self.action_bar(ui);
         }
 
         ui.add_space(4.0);
@@ -712,7 +825,7 @@ impl App {
                 ui.set_width(ui.available_width());
                 egui::ScrollArea::vertical().max_height(140.0).stick_to_bottom(true).show(ui, |ui| {
                     for line in self.log.lock().unwrap().iter() {
-                        ui.label(RichText::new(line).monospace().size(12.0).color(MUTED));
+                        ui.add(egui::Label::new(RichText::new(line).monospace().size(12.0).color(MUTED)).wrap());
                     }
                 });
             });
@@ -739,11 +852,27 @@ impl eframe::App for App {
             ctx.request_repaint_after(Duration::from_millis(80)); // medidor de som fluido
         }
 
+        let margin: i8 = if ui.available_width() < 420.0 { 12 } else { 18 };
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(BG).inner_margin(18))
+            .frame(egui::Frame::new().fill(BG).inner_margin(margin))
             .show(ui, |ui| {
+                let viewport_h = ui.available_height();
                 egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                    self.content(ui);
+                    let avail_w = ui.available_width();
+                    let max_w = 980.0;
+                    if avail_w > max_w {
+                        let pad = (avail_w - max_w) * 0.5;
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            ui.add_space(pad);
+                            ui.vertical(|ui| {
+                                ui.set_width(max_w);
+                                self.content(ui, viewport_h);
+                            });
+                        });
+                    } else {
+                        self.content(ui, viewport_h);
+                    }
                 });
             });
     }
@@ -762,8 +891,8 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("telinha")
-            .with_inner_size([500.0, 900.0])
-            .with_min_inner_size([420.0, 560.0])
+            .with_inner_size([520.0, 740.0])
+            .with_min_inner_size([340.0, 420.0])
             .with_icon(Arc::new(app_icon())),
         ..Default::default()
     };

@@ -45,17 +45,21 @@ END
     );
     std::fs::write(out.join("telinha.rc"), rc).unwrap();
 
-    // windres do LLVM-MinGW (está no PATH via build.ps1).
+    // windres do LLVM-MinGW ou MSYS2 MinGW (no PATH via build.ps1).
     let obj = out.join("telinha-res.o");
-    let status = Command::new("x86_64-w64-mingw32-windres")
-        .current_dir(out)
-        .args(["-i", "telinha.rc", "-o"])
-        .arg(&obj)
-        .args(["-O", "coff"])
-        .status();
-    match status {
-        Ok(s) if s.success() => println!("cargo:rustc-link-arg-bins={}", obj.display()),
-        _ => println!("cargo:warning=windres não encontrado: o .exe ficará sem ícone embutido"),
+    let ok = ["x86_64-w64-mingw32-windres", "windres"].iter().any(|tool| {
+        Command::new(tool)
+            .current_dir(out)
+            .args(["-i", "telinha.rc", "-o"])
+            .arg(&obj)
+            .args(["-O", "coff"])
+            .status()
+            .is_ok_and(|s| s.success())
+    });
+    if ok {
+        println!("cargo:rustc-link-arg-bins={}", obj.display());
+    } else {
+        println!("cargo:warning=windres não encontrado: o .exe ficará sem ícone embutido");
     }
 }
 

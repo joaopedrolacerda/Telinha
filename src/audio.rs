@@ -38,9 +38,8 @@ pub struct AudioInfo {
 pub enum AudioSource {
     /// Tudo que toca na saída padrão do PC.
     System,
-    /// Só estes processos. `include_tree` inclui os processos-filhos
-    /// (ex.: navegadores tocam som num subprocesso).
-    Processes { pids: Vec<u32>, include_tree: bool },
+    /// Só estes processos (e suas árvores de processos-filhos).
+    Processes { pids: Vec<u32> },
 }
 
 // ---------------------------------------------------------------- controle
@@ -125,7 +124,7 @@ pub fn start(
 ) -> Result<(AudioInfo, AudioHandle)> {
     match source {
         AudioSource::System => start_system(tx, control),
-        AudioSource::Processes { pids, include_tree } => start_processes(pids, include_tree, tx, control),
+        AudioSource::Processes { pids } => start_processes(pids, tx, control),
     }
 }
 
@@ -221,10 +220,10 @@ type SampleQueue = Arc<Mutex<VecDeque<f32>>>;
 
 fn start_processes(
     pids: Vec<u32>,
-    include_tree: bool,
     tx: broadcast::Sender<Bytes>,
     control: Arc<AudioControl>,
 ) -> Result<(AudioInfo, AudioHandle)> {
+    let pids = filter_root_pids(pids);
     if pids.is_empty() {
         bail!("nenhum aplicativo escolhido para o som");
     }
@@ -236,7 +235,7 @@ fn start_processes(
         let queue: SampleQueue = Default::default();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<()>>();
         let (q, s) = (queue.clone(), stop.clone());
-        thread::spawn(move || capture_process(pid, include_tree, q, s, ready_tx));
+        thread::spawn(move || capture_process(pid, q, s, ready_tx));
         match ready_rx.recv().unwrap_or_else(|_| Err(anyhow!("a captura terminou"))) {
             Ok(()) => queues.push(queue),
             Err(e) => errors.push(format!("{} (pid {pid}): {e:#}", process_name(pid).unwrap_or_default())),
@@ -260,13 +259,16 @@ fn start_processes(
 }
 
 /// Uma thread por processo: lê o som dele e põe na fila (f32 estéreo 48 kHz).
-fn capture_process(pid: u32, include_tree: bool, queue: SampleQueue, stop: Arc<AtomicBool>, ready: mpsc::Sender<Result<()>>) {
+fn capture_process(pid: u32, queue: SampleQueue, stop: Arc<AtomicBool>, ready: mpsc::Sender<Result<()>>) {
     use wasapi::*;
     let _ = initialize_mta();
 
     let setup = || -> Result<(AudioClient, AudioCaptureClient, Handle)> {
         let format = WaveFormat::new(32, 32, SampleType::Float, APP_RATE as usize, APP_CHANNELS, None);
-        let mut client = AudioClient::new_application_loopback_client(pid, include_tree)?;
+        // ATENÇÃO: na crate `wasapi`, o 2º parâmetro escolhe entre
+        // PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE (`true` = só este processo e filhos) e
+        // PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE (`false` = TODO O PC exceto este processo).
+        let mut client = AudioClient::new_application_loopback_client(pid, true)?;
         let mode = StreamMode::EventsShared { autoconvert: true, buffer_duration_hns: 0 };
         client.initialize_client(&format, Direction::Capture, mode, None)?;
         let event = client.set_get_eventhandle()?;
@@ -438,5 +440,112 @@ pub fn process_name(pid: u32) -> Option<String> {
         }
         let path = String::from_utf16_lossy(&buf[..len as usize]);
         path.rsplit('\\').next().map(str::to_string)
+    }
+}
+
+/// Remove PIDs repetidos ou filhos de outro PID já presente na lista.
+/// Como o loopback por processo do Windows captura toda a árvore de processos-filhos
+/// (`PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE`), manter pai e filho juntos
+/// duplicaria o som do processo-filho na mixagem.
+fn filter_root_pids(pids: Vec<u32>) -> Vec<u32> {
+    dedupe_process_trees(pids, &parent_pid_map())
+}
+
+fn parent_pid_map() -> std::collections::HashMap<u32, u32> {
+    use std::collections::HashMap;
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+    };
+
+    let mut map = HashMap::new();
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE || snap.is_null() {
+            return map;
+        }
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        if Process32FirstW(snap, &mut entry) != 0 {
+            loop {
+                map.insert(entry.th32ProcessID, entry.th32ParentProcessID);
+                if Process32NextW(snap, &mut entry) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snap);
+    }
+    map
+}
+
+fn dedupe_process_trees(pids: Vec<u32>, parents: &std::collections::HashMap<u32, u32>) -> Vec<u32> {
+    use std::collections::HashSet;
+
+    let mut unique = Vec::with_capacity(pids.len());
+    let mut seen = HashSet::with_capacity(pids.len());
+    for pid in pids {
+        if seen.insert(pid) {
+            unique.push(pid);
+        }
+    }
+
+    let is_ancestor = |candidate: u32, descendant: u32| -> bool {
+        let mut cur = descendant;
+        let mut visited = HashSet::new();
+        visited.insert(cur);
+        for _ in 0..64 {
+            let Some(&ppid) = parents.get(&cur) else { break };
+            if ppid == 0 || !visited.insert(ppid) {
+                break;
+            }
+            if ppid == candidate {
+                return true;
+            }
+            cur = ppid;
+        }
+        false
+    };
+
+    unique
+        .into_iter()
+        .filter(|&pid| {
+            let mut cur = pid;
+            let mut visited = HashSet::new();
+            visited.insert(cur);
+            for _ in 0..64 {
+                let Some(&ppid) = parents.get(&cur) else { break };
+                if ppid == 0 || !visited.insert(ppid) {
+                    break;
+                }
+                if seen.contains(&ppid) {
+                    // Em caso de ciclo por reuso de PID no Windows, mantém o menor PID.
+                    if !is_ancestor(pid, ppid) || pid > ppid {
+                        return false;
+                    }
+                }
+                cur = ppid;
+            }
+            true
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::dedupe_process_trees;
+    use std::collections::HashMap;
+
+    #[test]
+    fn keeps_only_root_pids_in_process_tree() {
+        let parents = HashMap::from([(200, 100), (300, 200), (400, 50), (500, 50)]);
+        assert_eq!(dedupe_process_trees(vec![100, 200, 300, 400, 500, 400], &parents), vec![100, 400, 500]);
+    }
+
+    #[test]
+    fn handles_parent_cycles_safely() {
+        let parents = HashMap::from([(10, 20), (20, 10)]);
+        assert_eq!(dedupe_process_trees(vec![10], &parents), vec![10]);
+        assert_eq!(dedupe_process_trees(vec![10, 20], &parents), vec![10]);
     }
 }

@@ -100,10 +100,10 @@ fn main() -> Result<()> {
                 None => anyhow::bail!("\"{want}\" não tem áudio aberto agora (veja --list-audio-apps)"),
             }
         }
-        Some(AudioSource::Processes { pids, include_tree: false })
+        Some(AudioSource::Processes { pids })
     } else if args.app_audio {
         let pid = source.pid.ok_or_else(|| anyhow::anyhow!("não achei o processo da janela"))?;
-        Some(AudioSource::Processes { pids: vec![pid], include_tree: true })
+        Some(AudioSource::Processes { pids: vec![pid] })
     } else if args.audio
         || Confirm::with_theme(&ColorfulTheme::default())
             .with_prompt("Compartilhar o som do PC também?")
