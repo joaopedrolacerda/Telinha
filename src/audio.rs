@@ -40,6 +40,8 @@ pub enum AudioSource {
     System,
     /// Só estes processos (e suas árvores de processos-filhos).
     Processes { pids: Vec<u32> },
+    /// Todo o som do PC, exceto estes aplicativos (nomes de .exe, case-insensitive).
+    ExcludeApps { names: Vec<String> },
 }
 
 // ---------------------------------------------------------------- controle
@@ -125,6 +127,7 @@ pub fn start(
     match source {
         AudioSource::System => start_system(tx, control),
         AudioSource::Processes { pids } => start_processes(pids, tx, control),
+        AudioSource::ExcludeApps { names } => start_exclude_apps(names, tx, control),
     }
 }
 
@@ -218,6 +221,34 @@ where
 
 type SampleQueue = Arc<Mutex<VecDeque<f32>>>;
 
+#[derive(Clone, Copy)]
+enum LoopbackMode {
+    /// Captura SOMENTE este processo e sua árvore de processos-filhos.
+    Include,
+    /// Captura TODO o som do PC, EXCETO este processo e sua árvore de processos-filhos.
+    Exclude,
+}
+
+struct StreamSlot {
+    pid: u32,
+    queue: SampleQueue,
+    primed: bool,
+    done: Arc<AtomicBool>,
+}
+
+fn spawn_loopback_slot(pid: u32, mode: LoopbackMode, stop: Arc<AtomicBool>) -> Result<StreamSlot> {
+    let queue: SampleQueue = Default::default();
+    let done = Arc::new(AtomicBool::new(false));
+    let (ready_tx, ready_rx) = mpsc::channel::<Result<()>>();
+    let (q, d) = (queue.clone(), done.clone());
+    thread::spawn(move || {
+        capture_process(pid, mode, q, stop, ready_tx);
+        d.store(true, Ordering::Relaxed);
+    });
+    ready_rx.recv().unwrap_or_else(|_| Err(anyhow!("a captura terminou")))?;
+    Ok(StreamSlot { pid, queue, primed: false, done })
+}
+
 fn start_processes(
     pids: Vec<u32>,
     tx: broadcast::Sender<Bytes>,
@@ -228,29 +259,26 @@ fn start_processes(
         bail!("nenhum aplicativo escolhido para o som");
     }
     let stop = Arc::new(AtomicBool::new(false));
-    let mut queues = Vec::new();
+    let mut slots = Vec::new();
     let mut errors = Vec::new();
 
     for pid in pids {
-        let queue: SampleQueue = Default::default();
-        let (ready_tx, ready_rx) = mpsc::channel::<Result<()>>();
-        let (q, s) = (queue.clone(), stop.clone());
-        thread::spawn(move || capture_process(pid, q, s, ready_tx));
-        match ready_rx.recv().unwrap_or_else(|_| Err(anyhow!("a captura terminou"))) {
-            Ok(()) => queues.push(queue),
+        match spawn_loopback_slot(pid, LoopbackMode::Include, stop.clone()) {
+            Ok(slot) => slots.push(slot),
             Err(e) => errors.push(format!("{} (pid {pid}): {e:#}", process_name(pid).unwrap_or_default())),
         }
     }
     for e in &errors {
         logln!("Som de aplicativo indisponível: {e}");
     }
-    if queues.is_empty() {
+    if slots.is_empty() {
         bail!("não consegui capturar o som de nenhum aplicativo escolhido ({})", errors.join("; "));
     }
-    logln!("Capturando o som de {} processo(s)", queues.len());
+    logln!("Capturando o som de {} processo(s)", slots.len());
 
+    let slots = Arc::new(Mutex::new(slots));
     let s = stop.clone();
-    thread::spawn(move || mix_loop(queues, tx, control, s));
+    thread::spawn(move || mix_loop(slots, tx, control, s));
 
     Ok((
         AudioInfo { sample_rate: APP_RATE, channels: APP_CHANNELS as u16 },
@@ -258,17 +286,129 @@ fn start_processes(
     ))
 }
 
+/// Transmite todo o som do PC, exceto os aplicativos informados em `names`.
+///
+/// - 0 apps mutados (ou nenhum aberto): usa loopback do sistema inteiro.
+/// - 1 árvore de processo mutada (caso mais comum, ex.: só Discord ou só Spotify):
+///   usa `PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE` nativo do Windows!
+/// - 2+ árvores mutadas: captura todos os outros aplicativos via `INCLUDE` e monitora
+///   novos aplicativos abertos a cada 2s.
+fn start_exclude_apps(
+    names: Vec<String>,
+    tx: broadcast::Sender<Bytes>,
+    control: Arc<AudioControl>,
+) -> Result<(AudioInfo, AudioHandle)> {
+    if names.is_empty() {
+        return start_system(tx, control);
+    }
+
+    let procs = process_snapshot();
+    let muted_roots = resolve_muted_roots(&names, &procs);
+
+    if muted_roots.is_empty() {
+        logln!("Nenhum aplicativo mutado está aberto agora; transmitindo todo o som do PC.");
+        return start_system(tx, control);
+    }
+
+    let stop = Arc::new(AtomicBool::new(false));
+
+    if muted_roots.len() == 1 {
+        let root_pid = muted_roots[0];
+        let slot = spawn_loopback_slot(root_pid, LoopbackMode::Exclude, stop.clone())?;
+        logln!(
+            "Som do PC inteiro, mutando {} (pid {root_pid} e filhos)",
+            process_name(root_pid).unwrap_or_else(|| names[0].clone())
+        );
+        let slots = Arc::new(Mutex::new(vec![slot]));
+        let s = stop.clone();
+        thread::spawn(move || mix_loop(slots, tx, control, s));
+        return Ok((
+            AudioInfo { sample_rate: APP_RATE, channels: APP_CHANNELS as u16 },
+            AudioHandle { stop, _stop_tx: None },
+        ));
+    }
+
+    // 2+ árvores de processo mutadas: mixa todos os outros apps e acompanha novos apps a cada 2s.
+    let slots: Arc<Mutex<Vec<StreamSlot>>> = Default::default();
+    let added = sync_unmuted_slots(&names, &slots, &stop);
+    logln!(
+        "Mutando {} — capturando {} outro(s) processo(s) com som (atualização automática).",
+        names.join(", "),
+        added
+    );
+
+    let (slots_watch, stop_watch, names_watch) = (slots.clone(), stop.clone(), names);
+    thread::spawn(move || {
+        let mut ticks = 0u32;
+        while !stop_watch.load(Ordering::Relaxed) {
+            thread::sleep(Duration::from_millis(200));
+            ticks += 1;
+            if ticks < 10 {
+                continue; // a cada ~2s
+            }
+            ticks = 0;
+            let n = sync_unmuted_slots(&names_watch, &slots_watch, &stop_watch);
+            if n > 0 {
+                logln!("Novo(s) {n} processo(s) com som incluído(s) na transmissão.");
+            }
+        }
+    });
+
+    let s = stop.clone();
+    thread::spawn(move || mix_loop(slots, tx, control, s));
+
+    Ok((
+        AudioInfo { sample_rate: APP_RATE, channels: APP_CHANNELS as u16 },
+        AudioHandle { stop, _stop_tx: None },
+    ))
+}
+
+fn sync_unmuted_slots(muted_names: &[String], slots: &Arc<Mutex<Vec<StreamSlot>>>, stop: &Arc<AtomicBool>) -> usize {
+    let apps = list_audio_apps();
+    let candidate_pids: Vec<u32> = apps
+        .into_iter()
+        .filter(|a| !muted_names.iter().any(|m| m.eq_ignore_ascii_case(&a.name)))
+        .flat_map(|a| a.pids)
+        .collect();
+    let root_pids = filter_root_pids(candidate_pids);
+
+    let active_pids: Vec<u32> = {
+        let mut guard = slots.lock().unwrap();
+        guard.retain(|s| !s.done.load(Ordering::Relaxed));
+        guard.iter().map(|s| s.pid).collect()
+    };
+
+    let mut added = 0usize;
+    for pid in root_pids {
+        if active_pids.contains(&pid) || stop.load(Ordering::Relaxed) {
+            continue;
+        }
+        if let Ok(slot) = spawn_loopback_slot(pid, LoopbackMode::Include, stop.clone()) {
+            slots.lock().unwrap().push(slot);
+            added += 1;
+        }
+    }
+    added
+}
+
 /// Uma thread por processo: lê o som dele e põe na fila (f32 estéreo 48 kHz).
-fn capture_process(pid: u32, queue: SampleQueue, stop: Arc<AtomicBool>, ready: mpsc::Sender<Result<()>>) {
+fn capture_process(
+    pid: u32,
+    mode: LoopbackMode,
+    queue: SampleQueue,
+    stop: Arc<AtomicBool>,
+    ready: mpsc::Sender<Result<()>>,
+) {
     use wasapi::*;
     let _ = initialize_mta();
 
     let setup = || -> Result<(AudioClient, AudioCaptureClient, Handle)> {
         let format = WaveFormat::new(32, 32, SampleType::Float, APP_RATE as usize, APP_CHANNELS, None);
-        // ATENÇÃO: na crate `wasapi`, o 2º parâmetro escolhe entre
-        // PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE (`true` = só este processo e filhos) e
-        // PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE (`false` = TODO O PC exceto este processo).
-        let mut client = AudioClient::new_application_loopback_client(pid, true)?;
+        // Na crate `wasapi`, o 2º parâmetro escolhe entre:
+        // - `true`  -> PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE (só este processo e filhos)
+        // - `false` -> PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE (todo o PC exceto este processo e filhos)
+        let include = matches!(mode, LoopbackMode::Include);
+        let mut client = AudioClient::new_application_loopback_client(pid, include)?;
         let mode = StreamMode::EventsShared { autoconvert: true, buffer_duration_hns: 0 };
         client.initialize_client(&format, Direction::Capture, mode, None)?;
         let event = client.set_get_eventhandle()?;
@@ -314,12 +454,16 @@ fn capture_process(pid: u32, queue: SampleQueue, stop: Arc<AtomicBool>, ready: m
 }
 
 /// Mistura as filas a cada 20ms, aplica volume e envia.
-fn mix_loop(queues: Vec<SampleQueue>, tx: broadcast::Sender<Bytes>, control: Arc<AudioControl>, stop: Arc<AtomicBool>) {
+fn mix_loop(
+    slots: Arc<Mutex<Vec<StreamSlot>>>,
+    tx: broadcast::Sender<Bytes>,
+    control: Arc<AudioControl>,
+    stop: Arc<AtomicBool>,
+) {
     const CHUNK: usize = (APP_RATE as usize / 50) * APP_CHANNELS; // 20ms
     const PRIME: usize = CHUNK * 2; // espera 40ms acumulados antes de tocar (evita estalos)
     const MAX: usize = CHUNK * 8; // mais de 160ms atrasado: descarta o excesso
 
-    let mut primed = vec![false; queues.len()];
     let mut mix = vec![0f32; CHUNK];
     let mut next = Instant::now();
 
@@ -332,24 +476,27 @@ fn mix_loop(queues: Vec<SampleQueue>, tx: broadcast::Sender<Bytes>, control: Arc
         }
 
         mix.iter_mut().for_each(|s| *s = 0.0);
-        for (i, q) in queues.iter().enumerate() {
-            let mut q = q.lock().unwrap();
-            if q.len() > MAX {
-                let excess = q.len() - PRIME;
-                q.drain(..excess - excess % APP_CHANNELS);
-            }
-            if !primed[i] {
-                if q.len() < PRIME {
-                    continue;
+        {
+            let mut guard = slots.lock().unwrap();
+            for slot in guard.iter_mut() {
+                let mut q = slot.queue.lock().unwrap();
+                if q.len() > MAX {
+                    let excess = q.len() - PRIME;
+                    q.drain(..excess - excess % APP_CHANNELS);
                 }
-                primed[i] = true;
-            }
-            if q.len() < CHUNK {
-                primed[i] = false; // acabou o som (ou atrasou): espera encher de novo
-            }
-            let take = CHUNK.min(q.len());
-            for (m, s) in mix.iter_mut().zip(q.drain(..take)) {
-                *m += s;
+                if !slot.primed {
+                    if q.len() < PRIME {
+                        continue;
+                    }
+                    slot.primed = true;
+                }
+                if q.len() < CHUNK {
+                    slot.primed = false; // acabou o som (ou atrasou): espera encher de novo
+                }
+                let take = CHUNK.min(q.len());
+                for (m, s) in mix.iter_mut().zip(q.drain(..take)) {
+                    *m += s;
+                }
             }
         }
 
@@ -448,27 +595,30 @@ pub fn process_name(pid: u32) -> Option<String> {
 /// (`PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE`), manter pai e filho juntos
 /// duplicaria o som do processo-filho na mixagem.
 fn filter_root_pids(pids: Vec<u32>) -> Vec<u32> {
-    dedupe_process_trees(pids, &parent_pid_map())
+    let parents: std::collections::HashMap<u32, u32> = process_snapshot().into_iter().map(|(p, pp, _)| (p, pp)).collect();
+    dedupe_process_trees(pids, &parents)
 }
 
-fn parent_pid_map() -> std::collections::HashMap<u32, u32> {
-    use std::collections::HashMap;
+/// Snapshot rápido de todos os processos ativos: `(pid, parent_pid, exe_name)`.
+fn process_snapshot() -> Vec<(u32, u32, String)> {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
     };
 
-    let mut map = HashMap::new();
+    let mut out = Vec::new();
     unsafe {
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if snap == INVALID_HANDLE_VALUE || snap.is_null() {
-            return map;
+            return out;
         }
         let mut entry: PROCESSENTRY32W = std::mem::zeroed();
         entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
         if Process32FirstW(snap, &mut entry) != 0 {
             loop {
-                map.insert(entry.th32ProcessID, entry.th32ParentProcessID);
+                let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
+                let exe = String::from_utf16_lossy(&entry.szExeFile[..len]);
+                out.push((entry.th32ProcessID, entry.th32ParentProcessID, exe));
                 if Process32NextW(snap, &mut entry) == 0 {
                     break;
                 }
@@ -476,7 +626,18 @@ fn parent_pid_map() -> std::collections::HashMap<u32, u32> {
         }
         CloseHandle(snap);
     }
-    map
+    out
+}
+
+/// Encontra os PIDs-raiz das árvores de processos correspondentes aos `.exe` mutados.
+fn resolve_muted_roots(muted_names: &[String], procs: &[(u32, u32, String)]) -> Vec<u32> {
+    let parents: std::collections::HashMap<u32, u32> = procs.iter().map(|&(p, pp, _)| (p, pp)).collect();
+    let matched: Vec<u32> = procs
+        .iter()
+        .filter(|(_, _, exe)| muted_names.iter().any(|m| m.eq_ignore_ascii_case(exe)))
+        .map(|&(pid, _, _)| pid)
+        .collect();
+    dedupe_process_trees(matched, &parents)
 }
 
 fn dedupe_process_trees(pids: Vec<u32>, parents: &std::collections::HashMap<u32, u32>) -> Vec<u32> {
@@ -533,7 +694,7 @@ fn dedupe_process_trees(pids: Vec<u32>, parents: &std::collections::HashMap<u32,
 
 #[cfg(test)]
 mod tests {
-    use super::dedupe_process_trees;
+    use super::{dedupe_process_trees, resolve_muted_roots};
     use std::collections::HashMap;
 
     #[test]
@@ -547,5 +708,21 @@ mod tests {
         let parents = HashMap::from([(10, 20), (20, 10)]);
         assert_eq!(dedupe_process_trees(vec![10], &parents), vec![10]);
         assert_eq!(dedupe_process_trees(vec![10, 20], &parents), vec![10]);
+    }
+
+    #[test]
+    fn resolves_single_and_multiple_muted_app_roots() {
+        let procs = vec![
+            (10, 1, "explorer.exe".into()),
+            (100, 10, "Discord.exe".into()),
+            (101, 100, "Discord.exe".into()),
+            (102, 101, "Discord.exe".into()),
+            (200, 10, "Spotify.exe".into()),
+            (201, 200, "Spotify.exe".into()),
+        ];
+        // Um app multi-processo colapsa para 1 raiz -> usa EXCLUDE nativo do Windows.
+        assert_eq!(resolve_muted_roots(&["discord.exe".into()], &procs), vec![100]);
+        // Dois apps distintos -> 2 raízes.
+        assert_eq!(resolve_muted_roots(&["discord.exe".into(), "spotify.exe".into()], &procs), vec![100, 200]);
     }
 }

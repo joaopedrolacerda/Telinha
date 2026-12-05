@@ -8,10 +8,24 @@ use bytes::Bytes;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 use tokio::sync::broadcast::{self, error::RecvError};
 use tokio::sync::watch;
 
+use crate::adapt::{AudioEncoder, Controller, SLOW_SEND};
+use crate::audio::{AudioInfo, TAG_AUDIO};
+use crate::capture::TAG_VIDEO;
+
 const VIEWER_HTML: &str = include_str!("viewer.html");
+
+/// O que o navegador precisa saber da transmissão. Muda quando o host troca a
+/// tela/som sem derrubar o link; os espectadores conectados recebem a versão nova.
+pub struct Hello {
+    /// JSON enviado ao navegador (`name`, `audio`).
+    pub json: String,
+    /// Formato original do som (para converter por espectador).
+    pub audio_info: Option<AudioInfo>,
+}
 
 #[derive(Clone)]
 pub struct AppState {
@@ -19,7 +33,7 @@ pub struct AppState {
     pub audio: broadcast::Sender<Bytes>,
     pub last_frame: crate::capture::FrameCache,
     pub token: Arc<String>,
-    pub hello: Arc<String>,
+    pub hello: watch::Receiver<Arc<Hello>>,
     pub viewers: Arc<AtomicUsize>,
     /// Vira `true` quando a sessão acaba: fecha os WebSockets abertos.
     pub shutdown: watch::Receiver<bool>,
@@ -61,38 +75,127 @@ async fn handle(mut socket: WebSocket, state: AppState) {
     let n = state.viewers.fetch_add(1, Ordering::SeqCst) + 1;
     crate::logln!("Espectador entrou ({n} assistindo)");
 
+    let mut hello = state.hello.clone();
+    let mut current = hello.borrow_and_update().clone();
+    let mut channels = current.audio_info.as_ref().map(|i| i.channels as usize).unwrap_or(2);
+    let mut quality = Controller::default();
+    let mut encoder = AudioEncoder::default();
+    // O navegador começa mudo (exige um clique para tocar): só manda som quando ele pedir.
+    let mut audio_on = false;
+    let mut last_video = Instant::now();
+    let mut held_video: Option<Bytes> = None;
+
     let first = state.last_frame.lock().unwrap().clone();
-    let mut ok = socket.send(Message::Text(state.hello.to_string())).await.is_ok();
+    let mut ok = socket.send(Message::Text(current.json.clone())).await.is_ok()
+        && socket.send(Message::Text(quality_msg(&quality))).await.is_ok();
     if let (true, Some(f)) = (ok, first) {
         ok = socket.send(Message::Binary(f.to_vec())).await.is_ok();
     }
-    if ok {
-        loop {
-            let out = tokio::select! {
-                r = video.recv() => r,
-                r = audio.recv() => r,
-                msg = socket.recv() => match msg {
-                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
-                    _ => continue,
-                },
-                _ = shutdown.changed() => {
-                    let _ = socket.send(Message::Close(None)).await;
+    while ok {
+        let gap = quality.level().video_gap;
+        let release_at = tokio::time::Instant::from_std(last_video + gap);
+        let mut lagged = false;
+        // `biased`: som antes de vídeo, para o quadro pesado não atrasar o som.
+        let packet: Option<Bytes> = tokio::select! {
+            biased;
+            _ = shutdown.changed() => {
+                let _ = socket.send(Message::Close(None)).await;
+                break;
+            }
+            msg = socket.recv() => match msg {
+                Some(Ok(Message::Text(t))) => {
+                    if handle_client_msg(&t, &mut quality, &mut audio_on) {
+                        ok = socket.send(Message::Text(quality_msg(&quality))).await.is_ok();
+                    }
+                    None
+                }
+                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                _ => None,
+            },
+            r = hello.changed() => {
+                if r.is_err() {
                     break;
                 }
-            };
-            match out {
-                Ok(packet) => {
-                    if socket.send(Message::Binary(packet.to_vec())).await.is_err() {
-                        break;
+                // O host trocou a tela/som: manda o formato novo e recomeça a conversão.
+                current = hello.borrow_and_update().clone();
+                channels = current.audio_info.as_ref().map(|i| i.channels as usize).unwrap_or(2);
+                encoder = AudioEncoder::default();
+                ok = socket.send(Message::Text(current.json.clone())).await.is_ok();
+                None
+            },
+            r = audio.recv() => match r {
+                Ok(p) if audio_on && p.len() > 1 => {
+                    Some(Bytes::from(encoder.encode(TAG_AUDIO, &p[1..], channels, quality.level())))
+                }
+                Ok(_) => None,
+                Err(RecvError::Lagged(_)) => { lagged = true; None }
+                Err(RecvError::Closed) => break,
+            },
+            r = video.recv() => match r {
+                Ok(frame) => {
+                    if !video.is_empty() {
+                        None // já chegou um quadro mais novo: pula este
+                    } else if last_video.elapsed() < gap {
+                        held_video = Some(frame); // conexão fraca: segura e manda daqui a pouco
+                        None
+                    } else {
+                        held_video = None;
+                        Some(frame)
                     }
                 }
-                // Espectador lento: pula o que ficou para trás.
-                Err(RecvError::Lagged(_)) => continue,
+                Err(RecvError::Lagged(_)) => { lagged = true; None }
                 Err(RecvError::Closed) => break,
+            },
+            _ = tokio::time::sleep_until(release_at), if held_video.is_some() => held_video.take(),
+        };
+
+        if ok && lagged && quality.trouble() {
+            log_change(&quality, "caiu");
+            ok = socket.send(Message::Text(quality_msg(&quality))).await.is_ok();
+        }
+        if let (true, Some(p)) = (ok, packet) {
+            let is_video = p.first() == Some(&TAG_VIDEO);
+            let t0 = Instant::now();
+            ok = socket.send(Message::Binary(p.to_vec())).await.is_ok();
+            if is_video {
+                last_video = Instant::now();
+            }
+            if ok && t0.elapsed() > SLOW_SEND && quality.trouble() {
+                log_change(&quality, "caiu");
+                ok = socket.send(Message::Text(quality_msg(&quality))).await.is_ok();
             }
         }
     }
 
     let n = state.viewers.fetch_sub(1, Ordering::SeqCst) - 1;
     crate::logln!("Espectador saiu ({n} assistindo)");
+}
+
+/// Mensagens do navegador. Devolve `true` se o nível de qualidade mudou.
+fn handle_client_msg(text: &str, quality: &mut Controller, audio_on: &mut bool) -> bool {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(text) else { return false };
+    match v.get("t").and_then(|t| t.as_str()) {
+        Some("audio") => {
+            *audio_on = v.get("on").and_then(|b| b.as_bool()).unwrap_or(false);
+            false
+        }
+        Some("stats") => {
+            let underruns = v.get("underruns").and_then(|n| n.as_u64()).unwrap_or(0) as u32;
+            let before = quality.index();
+            let changed = quality.report(underruns);
+            if changed {
+                log_change(quality, if quality.index() > before { "caiu" } else { "subiu" });
+            }
+            changed
+        }
+        _ => false,
+    }
+}
+
+fn log_change(q: &Controller, dir: &str) {
+    crate::logln!("Qualidade de um espectador {dir} para: {}", q.level().label);
+}
+
+fn quality_msg(q: &Controller) -> String {
+    serde_json::json!({ "t": "quality", "level": q.index(), "label": q.level().label }).to_string()
 }

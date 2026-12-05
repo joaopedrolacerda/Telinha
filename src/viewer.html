@@ -42,6 +42,12 @@
     #status { flex: 1 1 100%; justify-content: center; font-size: 13px; }
     button { padding: 8px 12px; font-size: 13px; }
   }
+  #vol { display: flex; align-items: center; gap: 6px; flex: 0 0 auto; }
+  #volRange { width: 96px; accent-color: #2563eb; cursor: pointer; margin: 0; }
+  #volPct { min-width: 3.2em; text-align: right; font-variant-numeric: tabular-nums; opacity: .8;
+    font-size: 12px; }
+  #quality { font-size: 12px; opacity: .65; white-space: nowrap; }
+  #quality.weak { color: #fbbf24; opacity: .9; }
 </style>
 </head>
 <body>
@@ -49,7 +55,12 @@
 <div id="msg"><span id="msgText">Conectando…</span></div>
 <div id="bar">
   <span id="status"><span class="dot"></span><span id="statusText">conectando</span></span>
+  <span id="quality" hidden></span>
   <button id="sound" class="primary" hidden>🔊 Ativar som</button>
+  <label id="vol" hidden title="Volume (setas ↑/↓)">
+    <input id="volRange" type="range" min="0" max="200" step="5" value="100" aria-label="Volume">
+    <span id="volPct">100%</span>
+  </label>
   <button id="full">⛶ Tela cheia</button>
 </div>
 <script>
@@ -65,9 +76,17 @@
   const statusText = document.getElementById("statusText");
   const soundBtn = document.getElementById("sound");
   const fullBtn = document.getElementById("full");
+  const volBox = document.getElementById("vol");
+  const volRange = document.getElementById("volRange");
+  const volPct = document.getElementById("volPct");
+  const qualityEl = document.getElementById("quality");
 
-  let audioCfg = null, audioCtx = null, nextTime = 0, muted = true;
+  let audioCfg = null, audioCtx = null, gainNode = null, nextTime = 0, muted = true;
   let decoding = false, pendingFrame = null, frames = 0, reconnectTimer = null;
+  let ws = null;
+  // Buffer de som adaptativo: começa curto e cresce quando a rede engasga.
+  const MIN_LATENCY = 0.08, MAX_LATENCY = 0.6;
+  let target = 0.12, underruns = 0, lastUnderrun = 0, needFade = true;
 
   function setStatus(cls, text) { statusEl.className = cls; statusText.textContent = text; }
   function showMsg(text) { msgText.textContent = text; msg.hidden = false; }
@@ -92,42 +111,130 @@
   }
 
   // ---------- áudio ----------
+  function sendJson(obj) {
+    if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(obj));
+  }
+
   function enableSound() {
     if (!audioCfg) return;
     if (!audioCtx) {
       try { audioCtx = new AudioContext({ sampleRate: audioCfg.sampleRate, latencyHint: "interactive" }); }
       catch { audioCtx = new AudioContext(); }
+      gainNode = audioCtx.createGain();
+      gainNode.connect(audioCtx.destination);
+      applyVolume(false);
     }
     audioCtx.resume();
     muted = false;
+    needFade = true;
+    nextTime = 0;
+    sendJson({ t: "audio", on: true });
     soundBtn.textContent = "🔇 Mudo";
     soundBtn.classList.remove("primary");
+    volBox.hidden = false;
   }
-  function toggleSound() {
-    if (muted) enableSound();
-    else { muted = true; soundBtn.textContent = "🔊 Ativar som"; soundBtn.classList.add("primary"); }
+  function disableSound() {
+    muted = true;
+    sendJson({ t: "audio", on: false }); // o servidor para de mandar som: economiza banda
+    soundBtn.textContent = "🔊 Ativar som";
+    soundBtn.classList.add("primary");
+    volBox.hidden = true;
   }
+  function toggleSound() { if (muted) enableSound(); else disableSound(); }
   soundBtn.onclick = toggleSound;
 
+  // ---------- volume de quem assiste ----------
+  function loadVolume() {
+    try { const v = parseInt(localStorage.getItem("telinha.volume"), 10); if (v >= 0 && v <= 200) return v; }
+    catch {}
+    return 100;
+  }
+  function applyVolume(save = true) {
+    const v = parseInt(volRange.value, 10);
+    volPct.textContent = `${v}%`;
+    if (gainNode) gainNode.gain.setTargetAtTime(v / 100, audioCtx.currentTime, 0.02);
+    if (save) { try { localStorage.setItem("telinha.volume", String(v)); } catch {} }
+  }
+  function nudgeVolume(delta) {
+    volRange.value = String(Math.max(0, Math.min(200, parseInt(volRange.value, 10) + delta)));
+    applyVolume();
+  }
+  volRange.value = String(loadVolume());
+  applyVolume(false);
+  volRange.addEventListener("input", () => applyVolume());
+  volRange.addEventListener("wheel", (e) => { e.preventDefault(); nudgeVolume(e.deltaY < 0 ? 5 : -5); },
+    { passive: false });
+
+  // ---------- reprodução ----------
+  const ULAW = new Float32Array(256);
+  for (let u = 0; u < 256; u++) {
+    const v = ~u & 0xff, exp = (v >> 4) & 7, mant = v & 0x0f;
+    const x = (((mant << 3) + 0x84) << exp) - 0x84;
+    ULAW[u] = ((v & 0x80) ? -x : x) / 32768;
+  }
+
+  // Pacote: [codec, canais, divisor, dados...]; codec 0 = PCM i16, 1 = μ-law.
   function playAudio(buf) {
-    if (muted || !audioCtx || audioCtx.state !== "running") return;
-    const ch = audioCfg.channels;
-    const pcm = new Int16Array(buf);
-    const frameCount = Math.floor(pcm.length / ch);
+    if (muted || !audioCfg || !audioCtx || audioCtx.state !== "running" || buf.byteLength < 3) return;
+    const head = new Uint8Array(buf, 0, 3);
+    const codec = head[0], ch = head[1] || 1, rate = audioCfg.sampleRate / (head[2] || 1);
+    let get, total;
+    if (codec === 1) {
+      const u = new Uint8Array(buf, 3);
+      total = u.length; get = (i) => ULAW[u[i]];
+    } else {
+      const pcm = new Int16Array(buf.slice(3));
+      total = pcm.length; get = (i) => pcm[i] / 32768;
+    }
+    const frameCount = Math.floor(total / ch);
     if (!frameCount) return;
-    const ab = audioCtx.createBuffer(ch, frameCount, audioCfg.sampleRate);
+    const ab = audioCtx.createBuffer(ch, frameCount, rate);
+    const fade = needFade ? Math.min(256, frameCount) : 0;
     for (let c = 0; c < ch; c++) {
       const out = ab.getChannelData(c);
-      for (let i = 0; i < frameCount; i++) out[i] = pcm[i * ch + c] / 32768;
+      for (let i = 0; i < frameCount; i++) out[i] = get(i * ch + c);
+      for (let i = 0; i < fade; i++) out[i] *= i / fade; // entra suave após um corte: sem estalo
     }
+
     const now = audioCtx.currentTime;
-    // Mantém ~60ms de folga; se acumulou atraso demais, recomeça.
-    if (nextTime < now + 0.02 || nextTime > now + 0.4) nextTime = now + 0.06;
+    if (nextTime < now + 0.005) {
+      // Buffer esvaziou (a rede atrasou): conta o engasgo e aumenta a folga.
+      if (nextTime > 0 && !needFade) {
+        underruns++;
+        lastUnderrun = now;
+        target = Math.min(MAX_LATENCY, target + 0.06);
+      }
+      nextTime = now + target;
+    } else if (nextTime > now + target + 0.35) {
+      // Chegou uma rajada atrasada: descarta para não acumular atraso.
+      needFade = true;
+      return;
+    }
+    needFade = false;
     const src = audioCtx.createBufferSource();
     src.buffer = ab;
-    src.connect(audioCtx.destination);
+    src.connect(gainNode);
     src.start(nextTime);
     nextTime += ab.duration;
+  }
+
+  // A cada 2s conta ao servidor como está o som (ele ajusta a qualidade) e,
+  // se a rede está estável, reduz a folga aos poucos (menos atraso).
+  setInterval(() => {
+    if (muted || !audioCtx) return;
+    sendJson({ t: "stats", underruns });
+    underruns = 0;
+    if (audioCtx.currentTime - lastUnderrun > 15 && target > MIN_LATENCY) {
+      target = Math.max(MIN_LATENCY, target - 0.01);
+    }
+  }, 2000);
+
+  function showQuality(q) {
+    const weak = q.level >= 2;
+    qualityEl.hidden = !weak;
+    qualityEl.className = weak ? "weak" : "";
+    qualityEl.textContent = `⚠ conexão fraca · qualidade ${q.label}`;
+    qualityEl.title = "A qualidade se ajusta sozinha à sua conexão.";
   }
 
   // ---------- conexão ----------
@@ -138,20 +245,25 @@
 
   function connect() {
     const proto = location.protocol === "https:" ? "wss" : "ws";
-    const ws = new WebSocket(`${proto}://${location.host}/ws?t=${encodeURIComponent(token)}`);
-    ws.binaryType = "arraybuffer";
-    ws.onopen = () => {
+    const sock = ws = new WebSocket(`${proto}://${location.host}/ws?t=${encodeURIComponent(token)}`);
+    sock.binaryType = "arraybuffer";
+    sock.onopen = () => {
       setStatus("live", "ao vivo");
       if (frames > 0) hideMsg();
       else showMsg("Aguardando vídeo…");
+      if (!muted) { nextTime = 0; needFade = true; sendJson({ t: "audio", on: true }); }
     };
-    ws.onmessage = (ev) => {
+    sock.onmessage = (ev) => {
       if (typeof ev.data === "string") {
-        const hello = JSON.parse(ev.data);
-        document.title = `telinha — ${hello.name}`;
-        audioCfg = hello.audio;
+        const m = JSON.parse(ev.data);
+        if (m.t === "quality") { showQuality(m); return; }
+        // Chega no início e de novo quando quem transmite troca a tela/som (mesmo link).
+        document.title = `telinha — ${m.name}`;
+        audioCfg = m.audio;
         soundBtn.hidden = !audioCfg;
-        setStatus("live", `ao vivo · ${hello.name}`);
+        volBox.hidden = !audioCfg || muted;
+        nextTime = 0; needFade = true;
+        setStatus("live", `ao vivo · ${m.name}`);
         return;
       }
       const tag = new Uint8Array(ev.data, 0, 1)[0];
@@ -159,8 +271,10 @@
       if (tag === 1) showFrame(body);
       else if (tag === 2) playAudio(body);
     };
-    ws.onerror = () => ws.close();
-    ws.onclose = () => {
+    sock.onerror = () => sock.close();
+    sock.onclose = () => {
+      if (ws !== sock) return;
+      qualityEl.hidden = true;
       setStatus("off", "desconectado");
       if (frames === 0) showMsg("Não foi possível conectar. Tentando de novo…");
       else showMsg("A transmissão foi encerrada ou caiu. Tentando reconectar…");
@@ -202,7 +316,15 @@
     else { clearTimeout(idleTimer); document.body.classList.add("idle"); }
   });
   addEventListener("pointermove", (e) => { if (e.pointerType === "mouse") wake(); });
-  addEventListener("keydown", wake);
+  addEventListener("keydown", (e) => {
+    wake();
+    if (!audioCfg || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (e.key === "m" || e.key === "M") toggleSound();
+    else if (e.target !== volRange && !muted && (e.key === "ArrowUp" || e.key === "ArrowDown")) {
+      e.preventDefault();
+      nudgeVolume(e.key === "ArrowUp" ? 10 : -10);
+    }
+  });
   wake();
 })();
 </script>

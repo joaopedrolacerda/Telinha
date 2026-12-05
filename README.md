@@ -72,6 +72,7 @@ Opções do `telinha-cli`:
 | `--audio` / `--no-audio` | — | com ou sem som (todo o som do PC), sem perguntar |
 | `--app-audio` | — | com `--app`: só o som do aplicativo compartilhado |
 | `--audio-from EXE` | — | só o som destes apps (repita para vários), ex.: `--audio-from chrome.exe` |
+| `--mute-app EXE` | — | todo o som do PC, mutando estes apps (repita para vários), ex.: `--mute-app discord.exe` |
 | `--list-audio-apps` | — | lista os apps com áudio aberto e sai |
 | `--volume` | 100 | volume da transmissão em % (0–200) |
 | `--cloudflared` | `cloudflared` | caminho do executável |

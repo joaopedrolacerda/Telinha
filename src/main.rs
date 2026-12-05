@@ -9,7 +9,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 use telinha::audio::{self, AudioApp, AudioControl, AudioSource};
 use telinha::capture::{self, SourceSpec};
-use telinha::session::{Session, SessionConfig};
+use telinha::session::{Media, MediaConfig, Session, SessionConfig};
 
 // ---------------------------------------------------------------- tema
 
@@ -126,6 +126,8 @@ struct Settings {
     audio_mode: AudioMode,
     /// Aplicativos marcados no modo "Escolher aplicativos" (nome do .exe).
     audio_apps: Vec<String>,
+    /// Aplicativos mutados no modo "Mutar aplicativos (resto do PC)" (nome do .exe).
+    muted_apps: Vec<String>,
     /// Volume da transmissão em % (0-200).
     volume: u16,
     fps: u32,
@@ -143,8 +145,10 @@ enum AudioMode {
     System,
     /// Só o aplicativo compartilhado (na tela inteira, vira System).
     SharedApp,
-    /// Os aplicativos marcados na lista.
+    /// Só os aplicativos marcados na lista.
     Apps,
+    /// Todo o som do PC, exceto os aplicativos marcados para mutar.
+    MuteApps,
 }
 
 impl Default for Settings {
@@ -156,6 +160,7 @@ impl Default for Settings {
             audio: true,
             audio_mode: AudioMode::SharedApp,
             audio_apps: vec![],
+            muted_apps: vec![],
             volume: 100,
             fps: 60,
             quality: 60,
@@ -181,7 +186,14 @@ fn estimate_mbps(s: &Settings, source_w: u32) -> f32 {
 enum State {
     Idle,
     Starting(mpsc::Receiver<anyhow::Result<Session>>),
-    Running { session: Session, since: Instant },
+    Running {
+        session: Session,
+        since: Instant,
+        /// Mexendo nas configurações com o link no ar.
+        editing: bool,
+        /// Ligando a captura/som novos (em outra thread) para trocar sem derrubar o link.
+        applying: Option<mpsc::Receiver<anyhow::Result<Media>>>,
+    },
 }
 
 struct App {
@@ -201,6 +213,8 @@ struct App {
     title_bar_done: bool,
     audio_apps: Vec<AudioApp>,
     audio_control: Arc<AudioControl>,
+    /// Configurações em uso na transmissão (para desfazer ao cancelar uma edição ao vivo).
+    live_settings: Option<Settings>,
 }
 
 impl App {
@@ -239,6 +253,7 @@ impl App {
             preview_at: Instant::now(),
             copied_at: None,
             title_bar_done: false,
+            live_settings: None,
         };
         app.refresh_sources();
         app
@@ -261,10 +276,11 @@ impl App {
         }
     }
 
-    fn start(&mut self) {
+    /// Tela/janela + som escolhidos na interface. `None` (com `self.error`) se faltar algo.
+    fn media_config(&mut self) -> Option<MediaConfig> {
         let Some(source) = self.selected().cloned() else {
             self.error = Some("Escolha uma tela ou um aplicativo.".into());
-            return;
+            return None;
         };
         self.error = None;
 
@@ -289,20 +305,30 @@ impl App {
                         self.error = Some(
                             "Marque pelo menos um aplicativo com som aberto (ou escolha outro modo de som).".into(),
                         );
-                        return;
+                        return None;
                     }
                     Some(AudioSource::Processes { pids })
+                }
+                AudioMode::MuteApps => {
+                    self.audio_apps = audio::list_audio_apps();
+                    Some(AudioSource::ExcludeApps { names: self.s.muted_apps.clone() })
                 }
             }
         };
 
+        Some(MediaConfig { source, audio, fps: self.s.fps, quality: self.s.quality, max_width: self.s.max_width })
+    }
+
+    fn start(&mut self) {
+        let Some(m) = self.media_config() else { return };
+        self.live_settings = Some(self.s.clone());
         let cfg = SessionConfig {
-            source,
-            audio,
+            source: m.source,
+            audio: m.audio,
             audio_control: self.audio_control.clone(),
-            fps: self.s.fps,
-            quality: self.s.quality,
-            max_width: self.s.max_width,
+            fps: m.fps,
+            quality: m.quality,
+            max_width: m.max_width,
             port: self.s.port,
             tunnel: self.s.tunnel,
             cloudflared: "cloudflared".into(),
@@ -317,14 +343,72 @@ impl App {
     }
 
     fn stop(&mut self) {
+        self.cancel_edit(); // parar no meio de uma edição: volta às opções em uso
         self.state = State::Idle; // soltar a sessão desliga tudo e derruba o link
         self.preview = None;
+        self.live_settings = None;
+    }
+
+    /// Libera as opções para edição, sem derrubar o link.
+    fn begin_edit(&mut self) {
+        if let State::Running { editing, .. } = &mut self.state {
+            *editing = true;
+            self.refresh_sources();
+        }
+    }
+
+    /// Desfaz o que foi mexido e volta a mostrar a transmissão como está.
+    fn cancel_edit(&mut self) {
+        if let State::Running { editing, applying, .. } = &mut self.state {
+            if *editing {
+                *editing = false;
+                *applying = None; // se estava ligando a mídia nova, ela é solta (parada)
+                if let Some(s) = &self.live_settings {
+                    let volume = self.s.volume; // o volume já vale ao vivo: não desfaz
+                    self.s = s.clone();
+                    self.s.volume = volume;
+                    self.refresh_sources();
+                }
+                self.error = None;
+            }
+        }
+    }
+
+    /// Liga a captura/som com as opções novas e troca quando estiver pronto.
+    fn apply_edit(&mut self) {
+        let Some(cfg) = self.media_config() else { return };
+        let State::Running { session, applying, .. } = &mut self.state else { return };
+        let starter = session.media_starter();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(starter.start(cfg));
+        });
+        *applying = Some(rx);
     }
 
     fn poll(&mut self) {
+        if let State::Running { session, editing, applying: applying @ Some(_), .. } = &mut self.state {
+            match applying.as_ref().unwrap().try_recv() {
+                Ok(Ok(media)) => {
+                    session.swap_media(media);
+                    *applying = None;
+                    *editing = false;
+                    self.live_settings = Some(self.s.clone());
+                    self.error = None;
+                }
+                Ok(Err(e)) => {
+                    *applying = None;
+                    self.error = Some(format!("Não deu para aplicar (a transmissão continua como estava): {e:#}"));
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => *applying = None,
+            }
+        }
         if let State::Starting(rx) = &self.state {
             match rx.try_recv() {
-                Ok(Ok(session)) => self.state = State::Running { session, since: Instant::now() },
+                Ok(Ok(session)) => {
+                    self.state = State::Running { session, since: Instant::now(), editing: false, applying: None }
+                }
                 Ok(Err(e)) => {
                     self.error = Some(format!("{e:#}"));
                     self.state = State::Idle;
@@ -488,6 +572,78 @@ impl App {
                         }
                     });
                 }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if self.s.audio_mode == AudioMode::MuteApps
+                        && ui.button("⟳").on_hover_text("Atualizar lista de aplicativos com som").clicked()
+                    {
+                        self.audio_apps = audio::list_audio_apps();
+                    }
+                    ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                        if ui
+                            .radio_value(&mut self.s.audio_mode, AudioMode::MuteApps, "Mutar aplicativos (resto do PC)")
+                            .changed()
+                        {
+                            self.audio_apps = audio::list_audio_apps();
+                        }
+                    });
+                });
+                if self.s.audio_mode == AudioMode::MuteApps {
+                    egui::Frame::new().fill(FIELD).corner_radius(8).inner_margin(10).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        let mut extra_closed: Vec<String> = self
+                            .s
+                            .muted_apps
+                            .iter()
+                            .filter(|m| !self.audio_apps.iter().any(|a| a.name.eq_ignore_ascii_case(m)))
+                            .cloned()
+                            .collect();
+                        extra_closed.sort_by_key(|s| s.to_lowercase());
+
+                        if self.audio_apps.is_empty() && extra_closed.is_empty() {
+                            ui.add(
+                                egui::Label::new(muted(
+                                    "Nenhum aplicativo com som aberto. Toque algo e clique em ⟳.",
+                                ))
+                                .wrap(),
+                            );
+                        }
+                        for app in &self.audio_apps {
+                            let mut is_muted = self.s.muted_apps.iter().any(|n| n.eq_ignore_ascii_case(&app.name));
+                            ui.horizontal_wrapped(|ui| {
+                                if ui.checkbox(&mut is_muted, &app.name).changed() {
+                                    self.s.muted_apps.retain(|n| !n.eq_ignore_ascii_case(&app.name));
+                                    if is_muted {
+                                        self.s.muted_apps.push(app.name.clone());
+                                    }
+                                }
+                                if is_muted {
+                                    ui.label(RichText::new("🔇 mutado").color(DANGER).size(12.0));
+                                } else if app.playing {
+                                    ui.label(RichText::new("● tocando").color(LIVE).size(12.0));
+                                }
+                            });
+                        }
+                        for closed_name in extra_closed {
+                            let mut is_muted = true;
+                            ui.horizontal_wrapped(|ui| {
+                                if ui.checkbox(&mut is_muted, &closed_name).changed() && !is_muted {
+                                    self.s.muted_apps.retain(|n| !n.eq_ignore_ascii_case(&closed_name));
+                                }
+                                ui.label(RichText::new("🔇 mutado (fechado)").color(MUTED).size(12.0));
+                            });
+                        }
+                        ui.add_space(2.0);
+                        ui.add(
+                            egui::Label::new(muted(if self.s.muted_apps.is_empty() {
+                                "Marque os aplicativos que você NÃO quer transmitir (nenhum marcado = todo o PC)."
+                            } else {
+                                "Todo o restante do PC será transmitido normalmente."
+                            }))
+                            .wrap(),
+                        );
+                    });
+                }
             });
 
             if !self.s.audio {
@@ -629,10 +785,11 @@ impl App {
     }
 
     fn live_card(&mut self, ui: &mut egui::Ui, max_preview_h: f32) {
-        let State::Running { session, since } = &self.state else { return };
+        let State::Running { session, since, editing, .. } = &self.state else { return };
         let (url, viewers, elapsed) = (session.share_url().to_string(), session.viewers.load(Ordering::Relaxed), since.elapsed());
         let is_public = session.public_url.is_some();
-        let mut stop = false;
+        let editing = *editing;
+        let (mut stop, mut edit) = (false, false);
 
         egui::Frame::new()
             .fill(Color32::from_rgb(0x12, 0x1c, 0x17))
@@ -696,6 +853,14 @@ impl App {
                 }
 
                 ui.add_space(6.0);
+                if !editing
+                    && ui
+                        .add_sized([ui.available_width(), 38.0], egui::Button::new(bold("⚙  Mudar configurações", 15.0)))
+                        .on_hover_text("Trocar tela, som ou qualidade sem mudar o link nem desconectar ninguém")
+                        .clicked()
+                {
+                    edit = true;
+                }
                 if ui
                     .add_sized(
                         [ui.available_width(), 42.0],
@@ -708,6 +873,8 @@ impl App {
             });
         if stop {
             self.stop();
+        } else if edit {
+            self.begin_edit();
         }
     }
 
@@ -756,7 +923,51 @@ impl App {
                     self.stop();
                 }
             }
-            State::Running { .. } => {}
+            State::Running { editing: false, .. } => {}
+            State::Running { applying, .. } => {
+                let busy = applying.is_some();
+                let (mut apply, mut cancel) = (false, false);
+                ui.add_space(4.0);
+                egui::Frame::new()
+                    .fill(CARD)
+                    .stroke(Stroke::new(1.0, ACCENT.gamma_multiply(0.6)))
+                    .corner_radius(10)
+                    .inner_margin(12)
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.add(
+                            egui::Label::new(muted(
+                                "Editando com o link no ar. Quem está assistindo continua conectado \
+                                 e passa a ver a nova configuração ao aplicar.",
+                            ))
+                            .wrap(),
+                        );
+                        ui.add_space(6.0);
+                        if busy {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spinner();
+                                ui.label("Aplicando…");
+                            });
+                        } else {
+                            ui.horizontal(|ui| {
+                                let w = ((ui.available_width() - 8.0) * 0.5).max(60.0);
+                                apply = ui
+                                    .add_sized(
+                                        [w, 40.0],
+                                        egui::Button::new(bold("Aplicar (mesmo link)", 15.0).color(Color32::WHITE))
+                                            .fill(ACCENT),
+                                    )
+                                    .clicked();
+                                cancel = ui.add_sized([w, 40.0], egui::Button::new("Cancelar")).clicked();
+                            });
+                        }
+                    });
+                if apply {
+                    self.apply_edit();
+                } else if cancel {
+                    self.cancel_edit();
+                }
+            }
         }
     }
 
@@ -785,6 +996,9 @@ impl App {
 
         let idle = matches!(self.state, State::Idle);
         let running = matches!(self.state, State::Running { .. });
+        // Ao vivo, tela/som/vídeo só ficam editáveis depois de "Mudar configurações"
+        // (e travam enquanto aplica). O link (túnel/porta) só muda parado.
+        let editable = idle || matches!(self.state, State::Running { editing: true, applying: None, .. });
         let wide = ui.available_width() >= 740.0;
         let max_preview_h = (viewport_h * 0.36).clamp(160.0, 360.0);
 
@@ -792,12 +1006,11 @@ impl App {
             ui.columns(2, |cols| {
                 if running {
                     self.live_card(&mut cols[0], max_preview_h);
-                    cols[1].add_enabled_ui(idle, |ui| self.source_card(ui));
-                    self.audio_card(&mut cols[1], idle);
-                    cols[1].add_enabled_ui(idle, |ui| {
-                        self.video_card(ui);
-                        self.link_card(ui);
-                    });
+                    cols[1].add_enabled_ui(editable, |ui| self.source_card(ui));
+                    self.audio_card(&mut cols[1], editable);
+                    cols[1].add_enabled_ui(editable, |ui| self.video_card(ui));
+                    cols[1].add_enabled_ui(idle, |ui| self.link_card(ui));
+                    self.action_bar(&mut cols[1]);
                 } else {
                     cols[0].add_enabled_ui(idle, |ui| self.source_card(ui));
                     self.audio_card(&mut cols[0], idle);
@@ -810,12 +1023,10 @@ impl App {
             });
         } else {
             self.live_card(ui, max_preview_h);
-            ui.add_enabled_ui(idle, |ui| self.source_card(ui));
-            self.audio_card(ui, idle); // volume fica ativo ao vivo
-            ui.add_enabled_ui(idle, |ui| {
-                self.video_card(ui);
-                self.link_card(ui);
-            });
+            ui.add_enabled_ui(editable, |ui| self.source_card(ui));
+            self.audio_card(ui, editable); // volume fica ativo ao vivo
+            ui.add_enabled_ui(editable, |ui| self.video_card(ui));
+            ui.add_enabled_ui(idle, |ui| self.link_card(ui));
             self.action_bar(ui);
         }
 

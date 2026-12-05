@@ -53,12 +53,16 @@ struct Args {
     no_audio: bool,
 
     /// Com --app: transmitir só o som do aplicativo compartilhado
-    #[arg(long, requires = "app", conflicts_with_all = ["no_audio", "audio_from"])]
+    #[arg(long, requires = "app", conflicts_with_all = ["no_audio", "audio_from", "mute_app"])]
     app_audio: bool,
 
     /// Transmitir só o som destes aplicativos (nome do .exe, ex.: chrome.exe). Pode repetir.
-    #[arg(long, value_name = "EXE", conflicts_with = "no_audio")]
+    #[arg(long, value_name = "EXE", conflicts_with_all = ["no_audio", "mute_app"])]
     audio_from: Vec<String>,
+
+    /// Transmitir todo o som do PC, mutando estes aplicativos (ex.: discord.exe). Pode repetir.
+    #[arg(long, value_name = "EXE", conflicts_with = "no_audio")]
+    mute_app: Vec<String>,
 
     /// Volume da transmissão em % (0-200)
     #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u16).range(0..=200))]
@@ -91,6 +95,8 @@ fn main() -> Result<()> {
 
     let audio = if args.no_audio {
         None
+    } else if !args.mute_app.is_empty() {
+        Some(AudioSource::ExcludeApps { names: args.mute_app.clone() })
     } else if !args.audio_from.is_empty() {
         let apps = audio::list_audio_apps();
         let mut pids = Vec::new();
