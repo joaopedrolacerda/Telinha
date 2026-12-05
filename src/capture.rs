@@ -84,8 +84,33 @@ fn visible_windows() -> Result<Vec<Window>> {
                 && w.width().unwrap_or(0) > 50
                 && w.height().unwrap_or(0) > 50
                 && w.process_id().map(|p| p != me).unwrap_or(true) // não lista a própria janela
+                && !is_cloaked(w.as_raw_hwnd() as usize)
         })
         .collect())
+}
+
+/// Janela "oculta" pelo Windows (ex.: TextInputHost, apps da Store suspensos ou em
+/// outra área de trabalho virtual): passa no teste de visível, mas não aparece na tela
+/// e o Windows recusa capturá-la.
+fn is_cloaked(hwnd: usize) -> bool {
+    use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+    let mut cloaked: u32 = 0;
+    let hr = unsafe {
+        DwmGetWindowAttribute(
+            hwnd as _,
+            DWMWA_CLOAKED as _,
+            &mut cloaked as *mut u32 as *mut _,
+            std::mem::size_of::<u32>() as u32,
+        )
+    };
+    hr == 0 && cloaked != 0
+}
+
+/// A janela ainda existe? (o identificador fica inválido se ela foi fechada,
+/// por exemplo um jogo que foi reaberto depois de a lista ser carregada).
+pub fn window_alive(handle: usize) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::IsWindow;
+    unsafe { IsWindow(handle as _) != 0 }
 }
 
 /// Telas disponíveis (para a interface).
@@ -357,11 +382,21 @@ pub fn spawn(spec: SourceSpec, cfg: Config, video: broadcast::Sender<Bytes>, cac
             Handler::start_free_threaded(settings(item, flags))
         }
         Kind::Window => {
+            if !window_alive(spec.handle) {
+                bail!("a janela \"{}\" foi fechada. Atualize a lista (⟳) e escolha de novo.", spec.name);
+            }
             let item = Window::from_raw_hwnd(spec.handle as *mut std::ffi::c_void);
             Handler::start_free_threaded(settings(item, flags))
         }
     }
-    .map_err(|e| anyhow!("não consegui iniciar a captura: {e}"))?;
+    .map_err(|e| match (&spec.kind, e) {
+        (Kind::Window, windows_capture::capture::GraphicsCaptureApiError::ItemConvertFailed) => anyhow!(
+            "o Windows não deixa capturar a janela \"{}\" (janela oculta ou do sistema). \
+             Escolha outra janela ou use Tela inteira.",
+            spec.name
+        ),
+        (_, e) => anyhow!("não consegui iniciar a captura: {e}"),
+    })?;
     Ok(CaptureHandle { control: Some(control) })
 }
 

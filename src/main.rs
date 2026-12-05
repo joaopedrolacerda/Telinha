@@ -278,11 +278,27 @@ impl App {
 
     /// Tela/janela + som escolhidos na interface. `None` (com `self.error`) se faltar algo.
     fn media_config(&mut self) -> Option<MediaConfig> {
-        let Some(source) = self.selected().cloned() else {
+        let Some(mut source) = self.selected().cloned() else {
             self.error = Some("Escolha uma tela ou um aplicativo.".into());
             return None;
         };
         self.error = None;
+
+        // A lista de janelas pode estar velha (ex.: o jogo foi fechado e reaberto):
+        // procura de novo a janela com o mesmo nome antes de desistir.
+        if self.s.share_window && !capture::window_alive(source.handle) {
+            self.refresh_sources();
+            match self.windows.iter().find(|w| w.name == source.name) {
+                Some(w) => source = w.clone(),
+                None => {
+                    self.error = Some(format!(
+                        "A janela \"{}\" foi fechada. Escolha outra na lista (ela já foi atualizada).",
+                        source.name
+                    ));
+                    return None;
+                }
+            }
+        }
 
         let audio = if !self.s.audio {
             None
@@ -829,7 +845,12 @@ impl App {
                 ui.label(muted(if is_public { "Link para compartilhar" } else { "Link local (só neste PC)" }));
                 egui::Frame::new().fill(FIELD).corner_radius(8).inner_margin(10).show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.add(egui::Label::new(RichText::new(&url).monospace().color(TEXT)).wrap().selectable(true));
+                    // Layout não justificado: nas colunas (modo largo) o egui justifica o texto
+                    // que quebra linha, e a URL, com poucos pontos de quebra, ficava com as
+                    // letras todas espaçadas.
+                    ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                        ui.add(egui::Label::new(RichText::new(&url).monospace().color(TEXT)).wrap().selectable(true));
+                    });
                 });
 
                 ui.horizontal_wrapped(|ui| {
@@ -1138,10 +1159,13 @@ impl eframe::App for App {
                     let max_w = 980.0;
                     if avail_w > max_w {
                         let pad = (avail_w - max_w) * 0.5;
+                        let spacing_x = ui.spacing().item_spacing.x;
                         ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 0.0;
+                            ui.spacing_mut().item_spacing.x = 0.0; // só para a margem centralizar exato
                             ui.add_space(pad);
                             ui.vertical(|ui| {
+                                // Devolve o espaçamento: sem isso as colunas e o botão ficam colados.
+                                ui.spacing_mut().item_spacing.x = spacing_x;
                                 ui.set_width(max_w);
                                 self.content(ui, viewport_h);
                             });
