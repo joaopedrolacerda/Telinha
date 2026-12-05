@@ -15,8 +15,12 @@
     padding: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px)
              env(safe-area-inset-bottom, 0px) env(safe-area-inset-left, 0px); }
   canvas { width: 100%; height: 100%; object-fit: contain; display: block; }
-  #bar { position: fixed; left: 50%; bottom: calc(16px + env(safe-area-inset-bottom, 0px));
-    transform: translateX(-50%); display: flex; flex-wrap: nowrap; gap: 8px; align-items: center;
+  /* left/right 0 + margin auto + fit-content: centraliza usando a largura toda da tela
+     (com left: 50% a barra quebraria linha já na metade da tela). Quebra linha só quando
+     os controles não cabem, em vez de cortar os botões da ponta. */
+  #bar { position: fixed; left: 0; right: 0; margin: 0 auto; width: fit-content;
+    bottom: calc(16px + env(safe-area-inset-bottom, 0px));
+    display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; align-items: center;
     padding: 8px 10px; border-radius: 12px; background: rgba(20,20,20,.82);
     backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); transition: opacity .3s;
     max-width: calc(100vw - 24px - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px)); }
@@ -25,7 +29,8 @@
     padding: 6px 12px; font: inherit; cursor: pointer; white-space: nowrap; }
   button:hover { background: #383838; }
   button.primary { background: #2563eb; border-color: #2563eb; }
-  #status { display: flex; align-items: center; gap: 6px; min-width: 0; flex: 0 1 auto; opacity: .85; }
+  #status { display: flex; align-items: center; gap: 6px; min-width: 0; flex: 0 1 auto; opacity: .85;
+    max-width: min(360px, 45vw); }
   #status .dot { flex: 0 0 auto; display: inline-block; width: 8px; height: 8px; border-radius: 50%;
     background: #888; }
   #statusText { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -39,7 +44,7 @@
   @media (max-width: 560px) {
     #bar { flex-wrap: wrap; justify-content: center; gap: 6px; padding: 8px;
       bottom: calc(12px + env(safe-area-inset-bottom, 0px)); }
-    #status { flex: 1 1 100%; justify-content: center; font-size: 13px; }
+    #status { flex: 1 1 100%; max-width: none; justify-content: center; font-size: 13px; }
     button { padding: 8px 12px; font-size: 13px; }
   }
   #vol { display: flex; align-items: center; gap: 6px; flex: 0 0 auto; }

@@ -472,7 +472,7 @@ impl App {
 
     fn source_card(&mut self, ui: &mut egui::Ui) {
         card(ui, "O que compartilhar", |ui| {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            row_right_to_left(ui, |ui| {
                 if ui.button("⟳").on_hover_text("Atualizar lista").clicked() {
                     self.refresh_sources();
                 }
@@ -533,7 +533,7 @@ impl App {
                         ui.add(egui::Label::new(muted("Compartilhando a tela inteira: vai todo o som do PC.")).wrap());
                     });
                 }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                row_right_to_left(ui, |ui| {
                     if self.s.audio_mode == AudioMode::Apps
                         && ui.button("⟳").on_hover_text("Atualizar lista de aplicativos com som").clicked()
                     {
@@ -573,7 +573,7 @@ impl App {
                     });
                 }
 
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                row_right_to_left(ui, |ui| {
                     if self.s.audio_mode == AudioMode::MuteApps
                         && ui.button("⟳").on_hover_text("Atualizar lista de aplicativos com som").clicked()
                     {
@@ -914,7 +914,7 @@ impl App {
                     .inner_margin(12)
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        row_right_to_left(ui, |ui| {
                             if ui.button("Cancelar").clicked() {
                                 cancel = true;
                             }
@@ -1054,6 +1054,15 @@ impl App {
             });
         });
     }
+}
+
+/// Linha com itens alinhados à direita (o primeiro fica na ponta direita).
+///
+/// `with_layout(right_to_left(Center))` direto numa coluna centraliza na altura *toda*
+/// que sobra: dentro da rolagem isso é a altura da janela, e o cartão estica até o fim.
+/// Dentro de `horizontal` a altura fica limitada à da própria linha.
+fn row_right_to_left<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    ui.horizontal(|ui| ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), add).inner).inner
 }
 
 /// "Ana, Bruno e 2 sem nome" (para a dica ao passar o mouse).
