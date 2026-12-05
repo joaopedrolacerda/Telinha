@@ -5,6 +5,7 @@ pub mod adapt;
 pub mod audio;
 pub mod capture;
 pub mod icon;
+pub mod roster;
 pub mod server;
 pub mod session;
 pub mod tunnel;

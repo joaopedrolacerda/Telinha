@@ -12,7 +12,7 @@ use crate::logln;
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use rand::{distributions::Alphanumeric, Rng};
-use std::sync::atomic::AtomicUsize;
+use crate::roster::Roster;
 use std::sync::Arc;
 use tokio::sync::{broadcast, watch};
 
@@ -149,7 +149,8 @@ pub struct Session {
     pub public_url: Option<String>,
     pub audio_info: Option<AudioInfo>,
     pub audio_control: Arc<AudioControl>,
-    pub viewers: Arc<AtomicUsize>,
+    /// Quem está assistindo (com o nome, se a pessoa se identificou).
+    pub roster: Roster,
     pub last_frame: FrameCache,
     starter: MediaStarter,
     media: Option<Media>,
@@ -188,7 +189,7 @@ impl Session {
             public_url: None,
             audio_info: media.audio_info.clone(),
             audio_control: cfg.audio_control.clone(),
-            viewers: Arc::new(AtomicUsize::new(0)),
+            roster: Roster::default(),
             last_frame: last_frame.clone(),
             starter,
             media: Some(media),
@@ -205,7 +206,7 @@ impl Session {
             last_frame,
             token: Arc::new(token.clone()),
             hello: hello_rx,
-            viewers: session.viewers.clone(),
+            roster: session.roster.clone(),
             shutdown: shutdown_rx,
         };
         let app = server::router(state);

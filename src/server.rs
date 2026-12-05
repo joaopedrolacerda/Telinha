@@ -6,7 +6,7 @@ use axum::routing::get;
 use axum::Router;
 use bytes::Bytes;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::broadcast::{self, error::RecvError};
@@ -15,6 +15,7 @@ use tokio::sync::watch;
 use crate::adapt::{AudioEncoder, Controller, SLOW_SEND};
 use crate::audio::{AudioInfo, TAG_AUDIO};
 use crate::capture::TAG_VIDEO;
+use crate::roster::{clean_name, Roster, RosterEntry};
 
 const VIEWER_HTML: &str = include_str!("viewer.html");
 
@@ -34,7 +35,7 @@ pub struct AppState {
     pub last_frame: crate::capture::FrameCache,
     pub token: Arc<String>,
     pub hello: watch::Receiver<Arc<Hello>>,
-    pub viewers: Arc<AtomicUsize>,
+    pub roster: Roster,
     /// Vira `true` quando a sessão acaba: fecha os WebSockets abertos.
     pub shutdown: watch::Receiver<bool>,
 }
@@ -72,13 +73,14 @@ async fn handle(mut socket: WebSocket, state: AppState) {
     let mut video = state.video.subscribe();
     let mut audio = state.audio.subscribe();
     let mut shutdown = state.shutdown.clone();
-    let n = state.viewers.fetch_add(1, Ordering::SeqCst) + 1;
-    crate::logln!("Espectador entrou ({n} assistindo)");
+    let me = state.roster.join(crate::adapt::LADDER[0].label);
+    crate::logln!("Espectador entrou ({} assistindo)", state.roster.count());
 
     let mut hello = state.hello.clone();
     let mut current = hello.borrow_and_update().clone();
     let mut channels = current.audio_info.as_ref().map(|i| i.channels as usize).unwrap_or(2);
     let mut quality = Controller::default();
+    me.set_quality(quality.level().label);
     let mut encoder = AudioEncoder::default();
     // O navegador começa mudo (exige um clique para tocar): só manda som quando ele pedir.
     let mut audio_on = false;
@@ -104,7 +106,7 @@ async fn handle(mut socket: WebSocket, state: AppState) {
             }
             msg = socket.recv() => match msg {
                 Some(Ok(Message::Text(t))) => {
-                    if handle_client_msg(&t, &mut quality, &mut audio_on) {
+                    if handle_client_msg(&t, &me, &mut quality, &mut audio_on) {
                         ok = socket.send(Message::Text(quality_msg(&quality))).await.is_ok();
                     }
                     None
@@ -150,7 +152,7 @@ async fn handle(mut socket: WebSocket, state: AppState) {
         };
 
         if ok && lagged && quality.trouble() {
-            log_change(&quality, "caiu");
+            log_change(&me, &quality, "caiu");
             ok = socket.send(Message::Text(quality_msg(&quality))).await.is_ok();
         }
         if let (true, Some(p)) = (ok, packet) {
@@ -161,18 +163,19 @@ async fn handle(mut socket: WebSocket, state: AppState) {
                 last_video = Instant::now();
             }
             if ok && t0.elapsed() > SLOW_SEND && quality.trouble() {
-                log_change(&quality, "caiu");
+                log_change(&me, &quality, "caiu");
                 ok = socket.send(Message::Text(quality_msg(&quality))).await.is_ok();
             }
         }
     }
 
-    let n = state.viewers.fetch_sub(1, Ordering::SeqCst) - 1;
-    crate::logln!("Espectador saiu ({n} assistindo)");
+    let who = me.name().unwrap_or_else(|| "Espectador".into());
+    drop(me);
+    crate::logln!("{who} saiu ({} assistindo)", state.roster.count());
 }
 
 /// Mensagens do navegador. Devolve `true` se o nível de qualidade mudou.
-fn handle_client_msg(text: &str, quality: &mut Controller, audio_on: &mut bool) -> bool {
+fn handle_client_msg(text: &str, me: &RosterEntry, quality: &mut Controller, audio_on: &mut bool) -> bool {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(text) else { return false };
     match v.get("t").and_then(|t| t.as_str()) {
         Some("audio") => {
@@ -184,16 +187,32 @@ fn handle_client_msg(text: &str, quality: &mut Controller, audio_on: &mut bool) 
             let before = quality.index();
             let changed = quality.report(underruns);
             if changed {
-                log_change(quality, if quality.index() > before { "caiu" } else { "subiu" });
+                log_change(me, quality, if quality.index() > before { "caiu" } else { "subiu" });
             }
             changed
+        }
+        Some("name") => {
+            // Identificação opcional: aparece só para quem transmite.
+            let name = v.get("name").and_then(|n| n.as_str()).and_then(clean_name);
+            let old = me.set_name(name.clone());
+            if name != old {
+                match (old, name) {
+                    (None, Some(n)) => crate::logln!("Espectador se identificou: {n}"),
+                    (Some(o), Some(n)) => crate::logln!("{o} agora é {n}"),
+                    (Some(o), None) => crate::logln!("{o} ficou anônimo"),
+                    (None, None) => {}
+                }
+            }
+            false
         }
         _ => false,
     }
 }
 
-fn log_change(q: &Controller, dir: &str) {
-    crate::logln!("Qualidade de um espectador {dir} para: {}", q.level().label);
+fn log_change(me: &RosterEntry, q: &Controller, dir: &str) {
+    me.set_quality(q.level().label);
+    let who = me.name().unwrap_or_else(|| "um espectador".into());
+    crate::logln!("Qualidade de {who} {dir} para: {}", q.level().label);
 }
 
 fn quality_msg(q: &Controller) -> String {

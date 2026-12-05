@@ -4,11 +4,11 @@
 use eframe::egui::{self, Color32, CornerRadius, FontFamily, FontId, RichText, Stroke, TextStyle, Vec2};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
-use std::sync::atomic::Ordering;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 use telinha::audio::{self, AudioApp, AudioControl, AudioSource};
 use telinha::capture::{self, SourceSpec};
+use telinha::roster::Viewer;
 use telinha::session::{Media, MediaConfig, Session, SessionConfig};
 
 // ---------------------------------------------------------------- tema
@@ -786,7 +786,9 @@ impl App {
 
     fn live_card(&mut self, ui: &mut egui::Ui, max_preview_h: f32) {
         let State::Running { session, since, editing, .. } = &self.state else { return };
-        let (url, viewers, elapsed) = (session.share_url().to_string(), session.viewers.load(Ordering::Relaxed), since.elapsed());
+        let (url, elapsed) = (session.share_url().to_string(), since.elapsed());
+        let audience = session.roster.snapshot();
+        let viewers = audience.len();
         let is_public = session.public_url.is_some();
         let editing = *editing;
         let (mut stop, mut edit) = (false, false);
@@ -800,13 +802,23 @@ impl App {
                 ui.set_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
                     ui.label(bold("● AO VIVO", 14.0).color(LIVE));
-                    ui.label(muted(format!(
+                    let count = ui.label(muted(format!(
                         "{} assistindo  ·  {:02}:{:02}",
                         viewers,
                         elapsed.as_secs() / 60,
                         elapsed.as_secs() % 60
                     )));
+                    if viewers > 0 {
+                        count.on_hover_text(audience_summary(&audience));
+                    }
                 });
+                if viewers > 0 {
+                    // Discreto: recolhido por padrão, só abre se quiser.
+                    egui::CollapsingHeader::new(muted("Quem está assistindo"))
+                        .id_salt("audience")
+                        .default_open(false)
+                        .show(ui, |ui| audience_list(ui, &audience));
+                }
                 ui.add(egui::Label::new(muted(&session.source_name)).wrap());
                 if self.s.auto_stop {
                     let left = (self.s.minutes as u64 * 60).saturating_sub(elapsed.as_secs());
@@ -1042,6 +1054,50 @@ impl App {
             });
         });
     }
+}
+
+/// "Ana, Bruno e 2 sem nome" (para a dica ao passar o mouse).
+fn audience_summary(audience: &[Viewer]) -> String {
+    let named: Vec<&str> = audience.iter().filter_map(|v| v.name.as_deref()).collect();
+    let anon = audience.len() - named.len();
+    let mut parts: Vec<String> = named.iter().map(|n| n.to_string()).collect();
+    if anon > 0 {
+        parts.push(if anon == 1 { "1 sem nome".into() } else { format!("{anon} sem nome") });
+    }
+    match parts.len() {
+        0 => String::new(),
+        1 => parts.remove(0),
+        _ => {
+            let last = parts.pop().unwrap();
+            format!("{} e {last}", parts.join(", "))
+        }
+    }
+}
+
+fn audience_list(ui: &mut egui::Ui, audience: &[Viewer]) {
+    egui::Frame::new().fill(FIELD).corner_radius(8).inner_margin(8).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        for v in audience {
+            ui.horizontal(|ui| {
+                match &v.name {
+                    Some(n) => ui.label(RichText::new(n).color(TEXT).size(13.0)),
+                    None => ui.label(RichText::new("sem nome").italics().color(MUTED).size(13.0)),
+                };
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let mins = v.since.elapsed().as_secs() / 60;
+                    let since = if mins == 0 { "agora".to_string() } else { format!("há {mins} min") };
+                    ui.label(muted(format!("{since} · {}", v.quality)).size(12.0))
+                        .on_hover_text("Tempo assistindo · qualidade atual da conexão");
+                });
+            });
+        }
+        if audience.iter().any(|v| v.name.is_none()) {
+            ui.add(
+                egui::Label::new(muted("Quem assiste pode se identificar pela barra do player, no navegador.").size(11.0))
+                    .wrap(),
+            );
+        }
+    });
 }
 
 /// Ícone da janela (o mesmo desenho embutido no .exe).

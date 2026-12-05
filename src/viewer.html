@@ -48,6 +48,23 @@
     font-size: 12px; }
   #quality { font-size: 12px; opacity: .65; white-space: nowrap; }
   #quality.weak { color: #fbbf24; opacity: .9; }
+  /* Identificação: discreta, opcional. */
+  #who { max-width: 140px; overflow: hidden; text-overflow: ellipsis; opacity: .75; }
+  #who.named { opacity: .9; }
+  #namebox { position: absolute; right: 0; bottom: calc(100% + 8px); display: flex; gap: 6px;
+    align-items: center; padding: 8px; border-radius: 10px; background: rgba(20,20,20,.94);
+    border: 1px solid #333; width: min(300px, calc(100vw - 24px)); }
+  #namebox input { flex: 1 1 auto; min-width: 0; background: #111; color: #eee; border: 1px solid #444;
+    border-radius: 8px; padding: 6px 10px; font: inherit; }
+  #namebox small { position: absolute; left: 10px; bottom: calc(100% + 4px); opacity: .6; font-size: 11px;
+    white-space: nowrap; }
+  #hint { position: fixed; top: calc(12px + env(safe-area-inset-top, 0px));
+    right: calc(12px + env(safe-area-inset-right, 0px)); display: flex; gap: 6px; align-items: center;
+    padding: 6px 6px 6px 12px; border-radius: 999px; background: rgba(20,20,20,.82); font-size: 13px;
+    backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); transition: opacity .4s;
+    max-width: calc(100vw - 24px); }
+  #hint.fade { opacity: 0; pointer-events: none; }
+  #hint button { padding: 4px 10px; font-size: 12px; }
 </style>
 </head>
 <body>
@@ -61,7 +78,19 @@
     <input id="volRange" type="range" min="0" max="200" step="5" value="100" aria-label="Volume">
     <span id="volPct">100%</span>
   </label>
+  <button id="who" title="Dizer quem é você (só quem transmite vê)">👤</button>
   <button id="full">⛶ Tela cheia</button>
+  <form id="namebox" hidden autocomplete="off">
+    <small>Só quem está transmitindo vê seu nome.</small>
+    <input id="nameInput" maxlength="32" placeholder="Seu nome (opcional)" aria-label="Seu nome"
+      enterkeyhint="done">
+    <button type="submit" class="primary">OK</button>
+  </form>
+</div>
+<div id="hint" hidden>
+  <span>Quer dizer quem é você?</span>
+  <button id="hintYes" class="primary">Identificar</button>
+  <button id="hintNo" aria-label="Agora não">✕</button>
 </div>
 <script>
 (() => {
@@ -84,6 +113,7 @@
   let audioCfg = null, audioCtx = null, gainNode = null, nextTime = 0, muted = true;
   let decoding = false, pendingFrame = null, frames = 0, reconnectTimer = null;
   let ws = null;
+  let identify = () => {}; // definido mais abaixo (manda o nome, se houver)
   // Buffer de som adaptativo: começa curto e cresce quando a rede engasga.
   const MIN_LATENCY = 0.08, MAX_LATENCY = 0.6;
   let target = 0.12, underruns = 0, lastUnderrun = 0, needFade = true;
@@ -252,6 +282,7 @@
       if (frames > 0) hideMsg();
       else showMsg("Aguardando vídeo…");
       if (!muted) { nextTime = 0; needFade = true; sendJson({ t: "audio", on: true }); }
+      identify();
     };
     sock.onmessage = (ev) => {
       if (typeof ev.data === "string") {
@@ -299,10 +330,64 @@
     document.addEventListener("webkitfullscreenchange", syncFullLabel);
   }
 
+  // ---------- identificação (opcional; só quem transmite vê) ----------
+  const whoBtn = document.getElementById("who");
+  const nameBox = document.getElementById("namebox");
+  const nameInput = document.getElementById("nameInput");
+  const hint = document.getElementById("hint");
+  function store(key, val) { try { val == null ? localStorage.removeItem(key) : localStorage.setItem(key, val); } catch {} }
+  function load(key) { try { return localStorage.getItem(key); } catch { return null; } }
+  let myName = (load("telinha.name") || "").trim().slice(0, 32);
+
+  function syncWho() {
+    whoBtn.textContent = myName ? `👤 ${myName}` : "👤";
+    whoBtn.classList.toggle("named", !!myName);
+  }
+  function sendName() { sendJson({ t: "name", name: myName }); }
+  identify = sendName; // chamado ao (re)conectar
+  function openNameBox() {
+    hideHint(true);
+    nameInput.value = myName;
+    nameBox.hidden = false;
+    wake();
+    nameInput.focus();
+    nameInput.select();
+  }
+  function closeNameBox() { nameBox.hidden = true; scheduleHide(); }
+  whoBtn.onclick = () => (nameBox.hidden ? openNameBox() : closeNameBox());
+  nameBox.onsubmit = (e) => {
+    e.preventDefault();
+    myName = nameInput.value.replace(/\s+/g, " ").trim().slice(0, 32);
+    store("telinha.name", myName || null);
+    syncWho();
+    sendName();
+    closeNameBox();
+  };
+  nameInput.addEventListener("keydown", (e) => { if (e.key === "Escape") closeNameBox(); });
+
+  // Convite pequeno na primeira visita; some sozinho e não volta se dispensado.
+  let hintTimer = null;
+  function hideHint(forever) {
+    clearTimeout(hintTimer);
+    hint.classList.add("fade");
+    setTimeout(() => (hint.hidden = true), 400);
+    if (forever) store("telinha.hintSeen", "1");
+  }
+  document.getElementById("hintYes").onclick = openNameBox;
+  document.getElementById("hintNo").onclick = () => hideHint(true);
+  if (!myName && !load("telinha.hintSeen")) {
+    setTimeout(() => {
+      if (myName || !nameBox.hidden) return;
+      hint.hidden = false;
+      hintTimer = setTimeout(() => hideHint(false), 12000);
+    }, 2500);
+  }
+  syncWho();
+
   let idleTimer = null, barHovered = false;
   function scheduleHide() {
     clearTimeout(idleTimer);
-    if (!barHovered) idleTimer = setTimeout(() => document.body.classList.add("idle"), 3000);
+    if (!barHovered && nameBox.hidden) idleTimer = setTimeout(() => document.body.classList.add("idle"), 3000);
   }
   function wake() {
     document.body.classList.remove("idle");
@@ -318,6 +403,7 @@
   addEventListener("pointermove", (e) => { if (e.pointerType === "mouse") wake(); });
   addEventListener("keydown", (e) => {
     wake();
+    if (e.target === nameInput) return; // digitando o nome: sem atalhos
     if (!audioCfg || e.ctrlKey || e.metaKey || e.altKey) return;
     if (e.key === "m" || e.key === "M") toggleSound();
     else if (e.target !== volRange && !muted && (e.key === "ArrowUp" || e.key === "ArrowDown")) {
