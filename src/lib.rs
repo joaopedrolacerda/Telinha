@@ -9,3 +9,4 @@ pub mod roster;
 pub mod server;
 pub mod session;
 pub mod tunnel;
+pub mod update;

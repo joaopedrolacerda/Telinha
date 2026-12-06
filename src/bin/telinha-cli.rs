@@ -6,6 +6,7 @@ use std::time::Duration;
 use telinha::audio::{self, AudioControl, AudioSource};
 use telinha::capture;
 use telinha::session::{Session, SessionConfig};
+use telinha::update;
 
 /// Compartilhamento de tela simples: escolhe uma tela ou janela, gera um link
 /// temporário via Cloudflare Tunnel e derruba o link quando você encerra.
@@ -86,7 +87,29 @@ fn main() -> Result<()> {
         }
         return Ok(());
     }
-    println!("\n=== telinha — compartilhamento de tela ===\n");
+    println!("\n=== telinha {} — compartilhamento de tela ===\n", update::CURRENT);
+    // Procura versão nova em segundo plano; só fala algo se houver.
+    std::thread::spawn(|| {
+        if let Ok(Some(r)) = update::check() {
+            let mut msg = format!(
+                "\n⬆  Versão nova disponível: {} (esta é a {}). Baixe em: {}\n",
+                r.version,
+                update::CURRENT,
+                r.msi_url.as_deref().unwrap_or(&r.page_url)
+            );
+            if !r.notes.is_empty() {
+                msg.push_str("\n   O que mudou:\n");
+                for n in r.notes.iter().take(15) {
+                    match n {
+                        update::NoteLine::Heading(t) => msg.push_str(&format!("\n   {t}\n")),
+                        update::NoteLine::Bullet(t) => msg.push_str(&format!("     • {t}\n")),
+                        update::NoteLine::Text(t) => msg.push_str(&format!("     {t}\n")),
+                    }
+                }
+            }
+            println!("{msg}");
+        }
+    });
 
     let source = match capture::source_from_args(args.screen, args.app.as_deref())? {
         Some(s) => s,

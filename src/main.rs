@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use telinha::audio::{self, AudioApp, AudioControl, AudioSource};
 use telinha::capture::{self, SourceSpec};
 use telinha::roster::Viewer;
+use telinha::update::{self, NoteLine, Release};
 use telinha::session::{Media, MediaConfig, Session, SessionConfig};
 
 // ---------------------------------------------------------------- tema
@@ -136,6 +137,8 @@ struct Settings {
     tunnel: bool,
     auto_stop: bool,
     minutes: u32,
+    /// Versão nova cujo aviso foi dispensado (volta a avisar quando sair outra).
+    dismissed_update: String,
     port: u16,
 }
 
@@ -169,6 +172,7 @@ impl Default for Settings {
             auto_stop: false,
             minutes: 60,
             port: 8080,
+            dismissed_update: String::new(),
         }
     }
 }
@@ -215,7 +219,16 @@ struct App {
     audio_control: Arc<AudioControl>,
     /// Configurações em uso na transmissão (para desfazer ao cancelar uma edição ao vivo).
     live_settings: Option<Settings>,
+    /// Versão nova encontrada no GitHub (se houver).
+    update: Option<Release>,
+    update_rx: Option<mpsc::Receiver<anyhow::Result<Option<Release>>>>,
+    update_checked_at: Instant,
+    /// Para redesenhar quando a resposta do GitHub chegar.
+    ctx: egui::Context,
 }
+
+/// De quanto em quanto tempo procurar versão nova enquanto o app está aberto.
+const UPDATE_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
 
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
@@ -254,9 +267,26 @@ impl App {
             copied_at: None,
             title_bar_done: false,
             live_settings: None,
+            update: None,
+            update_rx: None,
+            update_checked_at: Instant::now(),
+            ctx: cc.egui_ctx.clone(),
         };
         app.refresh_sources();
+        app.check_update();
         app
+    }
+
+    /// Procura versão nova em segundo plano (o resultado chega em `poll`).
+    fn check_update(&mut self) {
+        let (tx, rx) = mpsc::channel();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(update::check());
+            ctx.request_repaint();
+        });
+        self.update_rx = Some(rx);
+        self.update_checked_at = Instant::now();
     }
 
     fn refresh_sources(&mut self) {
@@ -403,6 +433,25 @@ impl App {
     }
 
     fn poll(&mut self) {
+        if let Some(rx) = &self.update_rx {
+            match rx.try_recv() {
+                Ok(Ok(found)) => {
+                    if let Some(r) = &found {
+                        telinha::logln!("Versão nova disponível: {} (esta é a {})", r.version, update::CURRENT);
+                    }
+                    self.update = found;
+                    self.update_rx = None;
+                }
+                Ok(Err(e)) => {
+                    telinha::logln!("Não consegui procurar versão nova: {e:#}");
+                    self.update_rx = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => self.update_rx = None,
+            }
+        } else if self.update_checked_at.elapsed() >= UPDATE_EVERY {
+            self.check_update();
+        }
         if let State::Running { session, editing, applying: applying @ Some(_), .. } = &mut self.state {
             match applying.as_ref().unwrap().try_recv() {
                 Ok(Ok(media)) => {
@@ -467,6 +516,8 @@ impl App {
     fn header(&self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.label(bold("telinha", 26.0));
+            ui.label(muted(format!("v{}", update::CURRENT)).size(12.0))
+                .on_hover_text("Versão instalada");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let (text, color) = match &self.state {
                     State::Idle => ("PARADO", MUTED),
@@ -484,6 +535,66 @@ impl App {
             });
         });
         ui.add(egui::Label::new(muted("Compartilhe sua tela por um link temporário")).wrap());
+    }
+
+    /// Aviso de versão nova, com botão para baixar o instalador.
+    fn update_banner(&mut self, ui: &mut egui::Ui) {
+        let Some(r) = self.update.clone() else { return };
+        let version = r.version.to_string();
+        if self.s.dismissed_update == version {
+            return;
+        }
+        let (mut download, mut notes, mut dismiss) = (false, false, false);
+        egui::Frame::new()
+            .fill(ACCENT.gamma_multiply(0.14))
+            .stroke(Stroke::new(1.0, ACCENT.gamma_multiply(0.6)))
+            .corner_radius(10)
+            .inner_margin(12)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                    dismiss = ui.small_button("✕").on_hover_text("Avisar só na próxima versão").clicked();
+                    ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                        ui.label(bold(format!("Versão nova disponível: {version}"), 15.0).color(TEXT));
+                        ui.add(
+                            egui::Label::new(muted(format!(
+                                "Você está com a {}. Baixe o instalador e abra para atualizar \
+                                 (feche o telinha antes, se estiver transmitindo).",
+                                update::CURRENT
+                            )))
+                            .wrap(),
+                        );
+                        if !r.notes.is_empty() {
+                            egui::CollapsingHeader::new(bold(format!("O que mudou na {version}"), 13.0).color(TEXT))
+                                .id_salt("update_notes")
+                                .default_open(true)
+                                .show(ui, |ui| {
+                                    egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                                        release_notes(ui, &r.notes);
+                                    });
+                                });
+                        }
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            download = ui
+                                .add(egui::Button::new(bold("Baixar instalador", 14.0).color(Color32::WHITE)).fill(ACCENT))
+                                .clicked();
+                            notes = ui.button("Abrir no GitHub").clicked();
+                        });
+                    });
+                });
+            });
+        ui.add_space(4.0);
+        if download {
+            let url = r.msi_url.as_deref().unwrap_or(&r.page_url);
+            ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+        }
+        if notes {
+            ui.ctx().open_url(egui::OpenUrl::new_tab(&r.page_url));
+        }
+        if dismiss {
+            self.s.dismissed_update = version;
+        }
     }
 
     fn source_card(&mut self, ui: &mut egui::Ui) {
@@ -697,6 +808,23 @@ impl App {
                 ui.add(egui::ProgressBar::new(peak.sqrt()).desired_height(6.0).fill(color));
             }
             ui.add(egui::Label::new(muted("O volume vale para quem assiste e pode ser mudado ao vivo.")).wrap());
+            // Modos que gravam o PC inteiro: o som do player tocando neste PC volta na transmissão.
+            let whole_pc = matches!(self.s.audio_mode, AudioMode::System | AudioMode::MuteApps)
+                || (self.s.audio_mode == AudioMode::SharedApp && !self.s.share_window);
+            if whole_pc {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(
+                            "Vai assistir neste mesmo PC? Use \"Abrir no navegador\" (abre sem som) ou deixe o \
+                             player mudo: o som dele seria gravado de novo e viraria eco, que explode com volume \
+                             acima de 100%.",
+                        )
+                        .color(WARN)
+                        .size(12.5),
+                    )
+                    .wrap(),
+                );
+            }
         });
     }
 
@@ -860,8 +988,13 @@ impl App {
                         ui.ctx().copy_text(url.clone());
                         self.copied_at = Some(Instant::now());
                     }
-                    if ui.add(egui::Button::new("Abrir no navegador").min_size(Vec2::new(0.0, 32.0))).clicked() {
-                        ui.ctx().open_url(egui::OpenUrl::new_tab(&url));
+                    if ui
+                        .add(egui::Button::new("Abrir no navegador").min_size(Vec2::new(0.0, 32.0)))
+                        .on_hover_text("Abre o player neste PC, sem som (o som daqui voltaria em eco na transmissão)")
+                        .clicked()
+                    {
+                        // `host=1`: o player sabe que está no PC que transmite e não toca o som.
+                        ui.ctx().open_url(egui::OpenUrl::new_tab(format!("{url}&host=1")));
                     }
                 });
 
@@ -1007,6 +1140,7 @@ impl App {
     fn content(&mut self, ui: &mut egui::Ui, viewport_h: f32) {
         self.header(ui);
         ui.add_space(8.0);
+        self.update_banner(ui);
 
         if let Some(err) = self.error.clone() {
             egui::Frame::new()
@@ -1075,6 +1209,32 @@ impl App {
             });
         });
     }
+}
+
+/// Novidades de uma versão (títulos, itens e parágrafos), com quebra de linha.
+fn release_notes(ui: &mut egui::Ui, notes: &[NoteLine]) {
+    // Layout não justificado (o aviso pode estar numa coluna justificada).
+    ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+        for (i, n) in notes.iter().enumerate() {
+            match n {
+                NoteLine::Heading(t) => {
+                    if i > 0 {
+                        ui.add_space(4.0);
+                    }
+                    ui.label(bold(t, 13.0).color(TEXT));
+                }
+                NoteLine::Bullet(t) => {
+                    ui.horizontal_top(|ui| {
+                        ui.label(muted("•"));
+                        ui.add(egui::Label::new(RichText::new(t).color(TEXT).size(13.0)).wrap());
+                    });
+                }
+                NoteLine::Text(t) => {
+                    ui.add(egui::Label::new(muted(t).size(13.0)).wrap());
+                }
+            }
+        }
+    });
 }
 
 /// Linha com itens alinhados à direita (o primeiro fica na ponta direita).

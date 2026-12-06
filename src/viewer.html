@@ -99,7 +99,11 @@
 </div>
 <script>
 (() => {
-  const token = new URLSearchParams(location.search).get("t") || "";
+  const params = new URLSearchParams(location.search);
+  const token = params.get("t") || "";
+  // Aberto pelo botão "Abrir no navegador" do app: este é o PC que transmite. Tocar o som
+  // aqui faria ele ser capturado de novo e voltar em eco (e explodir com volume > 100%).
+  const isHost = params.get("host") === "1";
   const stage = document.getElementById("stage");
   const canvas = document.getElementById("screen");
   const ctx2d = canvas.getContext("2d");
@@ -150,19 +154,23 @@
     if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(obj));
   }
 
+  function makeAudio() {
+    try { audioCtx = new AudioContext({ sampleRate: audioCfg.sampleRate, latencyHint: "interactive" }); }
+    catch { audioCtx = new AudioContext(); }
+    gainNode = audioCtx.createGain();
+    gainNode.connect(audioCtx.destination);
+    applyVolume(false);
+    nextTime = 0;
+    needFade = true;
+  }
   function enableSound() {
-    if (!audioCfg) return;
-    if (!audioCtx) {
-      try { audioCtx = new AudioContext({ sampleRate: audioCfg.sampleRate, latencyHint: "interactive" }); }
-      catch { audioCtx = new AudioContext(); }
-      gainNode = audioCtx.createGain();
-      gainNode.connect(audioCtx.destination);
-      applyVolume(false);
-    }
-    audioCtx.resume();
+    if (!audioCfg || isHost) return;
+    if (!audioCtx) makeAudio();
+    audioCtx.resume().catch(() => {});
     muted = false;
     needFade = true;
     nextTime = 0;
+    setNeedsTap(false);
     sendJson({ t: "audio", on: true });
     soundBtn.textContent = "🔇 Mudo";
     soundBtn.classList.remove("primary");
@@ -170,13 +178,69 @@
   }
   function disableSound() {
     muted = true;
+    setNeedsTap(false);
     sendJson({ t: "audio", on: false }); // o servidor para de mandar som: economiza banda
     soundBtn.textContent = "🔊 Ativar som";
     soundBtn.classList.add("primary");
     volBox.hidden = true;
   }
-  function toggleSound() { if (muted) enableSound(); else disableSound(); }
+  function toggleSound() {
+    if (needsTap) { restoreSound(); return; }
+    if (muted) enableSound(); else disableSound();
+  }
   soundBtn.onclick = toggleSound;
+
+  // ---------- recuperação do som ----------
+  // O navegador pode suspender o áudio (ex.: celular após uma ligação ou ao trocar de app)
+  // ou o relógio do áudio pode travar (dispositivo de som reiniciado). Sem isto o som
+  // sumia para sempre, mesmo com os pacotes chegando.
+  let needsTap = false, packetsSinceCheck = 0, lastCtxTime = -1, stalls = 0;
+  function setNeedsTap(on) {
+    if (needsTap === on) return;
+    needsTap = on;
+    if (on) {
+      soundBtn.textContent = "🔊 Toque para voltar o som";
+      soundBtn.classList.add("primary");
+      wake(); // e a barra fica visível enquanto precisar do toque (ver scheduleHide)
+    } else if (!muted) {
+      soundBtn.textContent = "🔇 Mudo";
+      soundBtn.classList.remove("primary");
+    }
+  }
+  function restoreSound() {
+    // Chamado num toque/clique: o navegador deixa (re)ligar o áudio.
+    if (!audioCtx || audioCtx.state === "closed") makeAudio();
+    audioCtx.resume().then(() => setNeedsTap(false)).catch(() => {
+      try { audioCtx.close(); } catch {}
+      makeAudio();
+      audioCtx.resume().then(() => setNeedsTap(false)).catch(() => {});
+    });
+    nextTime = 0;
+    needFade = true;
+  }
+  setInterval(() => {
+    if (muted || !audioCtx) { lastCtxTime = -1; stalls = 0; packetsSinceCheck = 0; return; }
+    const arriving = packetsSinceCheck > 0;
+    packetsSinceCheck = 0;
+    if (audioCtx.state !== "running") {
+      audioCtx.resume().catch(() => {});
+      if (arriving) setNeedsTap(true);
+      return;
+    }
+    setNeedsTap(false);
+    // Relógio parado com som chegando: recria o áudio (não precisa de toque se já liberado).
+    if (arriving && audioCtx.currentTime === lastCtxTime) {
+      if (++stalls >= 2) {
+        stalls = 0;
+        try { audioCtx.close(); } catch {}
+        makeAudio();
+        audioCtx.resume().catch(() => {});
+      }
+    } else {
+      stalls = 0;
+    }
+    lastCtxTime = audioCtx.currentTime;
+  }, 1000);
 
   // ---------- volume de quem assiste ----------
   function loadVolume() {
@@ -210,6 +274,7 @@
 
   // Pacote: [codec, canais, divisor, dados...]; codec 0 = PCM i16, 1 = μ-law.
   function playAudio(buf) {
+    if (!muted) packetsSinceCheck++;
     if (muted || !audioCfg || !audioCtx || audioCtx.state !== "running" || buf.byteLength < 3) return;
     const head = new Uint8Array(buf, 0, 3);
     const codec = head[0], ch = head[1] || 1, rate = audioCfg.sampleRate / (head[2] || 1);
@@ -296,10 +361,13 @@
         // Chega no início e de novo quando quem transmite troca a tela/som (mesmo link).
         document.title = `telinha — ${m.name}`;
         audioCfg = m.audio;
-        soundBtn.hidden = !audioCfg;
-        volBox.hidden = !audioCfg || muted;
+        soundBtn.hidden = !audioCfg || isHost;
+        volBox.hidden = !audioCfg || muted || isHost;
         nextTime = 0; needFade = true;
-        setStatus("live", `ao vivo · ${m.name}`);
+        setStatus("live", isHost && audioCfg ? `ao vivo · ${m.name} · sem som aqui` : `ao vivo · ${m.name}`);
+        statusEl.title = isHost && audioCfg
+          ? "Este é o PC que transmite: o som não toca aqui para não voltar em eco na transmissão."
+          : "";
         return;
       }
       const tag = new Uint8Array(ev.data, 0, 1)[0];
@@ -380,7 +448,7 @@
   }
   document.getElementById("hintYes").onclick = openNameBox;
   document.getElementById("hintNo").onclick = () => hideHint(true);
-  if (!myName && !load("telinha.hintSeen")) {
+  if (!isHost && !myName && !load("telinha.hintSeen")) {
     setTimeout(() => {
       if (myName || !nameBox.hidden) return;
       hint.hidden = false;
@@ -392,7 +460,7 @@
   let idleTimer = null, barHovered = false;
   function scheduleHide() {
     clearTimeout(idleTimer);
-    if (!barHovered && nameBox.hidden) idleTimer = setTimeout(() => document.body.classList.add("idle"), 3000);
+    if (!barHovered && nameBox.hidden && !needsTap) idleTimer = setTimeout(() => document.body.classList.add("idle"), 3000);
   }
   function wake() {
     document.body.classList.remove("idle");
