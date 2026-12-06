@@ -8,7 +8,7 @@ use bytes::Bytes;
 use std::collections::HashMap;
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::broadcast::{self, error::RecvError};
 use tokio::sync::watch;
 
@@ -18,6 +18,17 @@ use crate::capture::TAG_VIDEO;
 use crate::roster::{clean_name, Roster, RosterEntry};
 
 const VIEWER_HTML: &str = include_str!("viewer.html");
+
+/// O navegador manda isto a cada quadro de vídeo que recebe.
+const ACK_MSG: &str = r#"{"t":"a"}"#;
+/// Quadros de vídeo enviados e ainda não confirmados. Sem esse limite o servidor
+/// mandava mais rápido do que a internet de quem assiste aguentava: os quadros se
+/// acumulavam no túnel, o atraso crescia sem parar e o vídeo "travava" depois de um
+/// tempo assistindo. Com o limite, quem tem conexão lenta recebe menos quadros por
+/// segundo, mas sempre os mais recentes.
+const MAX_IN_FLIGHT: u32 = 4;
+/// Sem confirmação nenhuma por esse tempo: considera os quadros perdidos e segue.
+const ACK_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// O que o navegador precisa saber da transmissão. Muda quando o host troca a
 /// tela/som sem derrubar o link; os espectadores conectados recebem a versão nova.
@@ -86,16 +97,29 @@ async fn handle(mut socket: WebSocket, state: AppState) {
     let mut audio_on = false;
     let mut last_video = Instant::now();
     let mut held_video: Option<Bytes> = None;
+    // Com o som desligado o navegador não manda relatório ("stats"), então nada fazia a
+    // qualidade voltar a subir: cada engasgo descia um nível para sempre e, depois de um
+    // tempo assistindo, o vídeo ficava preso em 5 quadros/s até recarregar a página.
+    let mut recover = tokio::time::interval(Duration::from_secs(2));
+    recover.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut in_flight: u32 = 0;
+    // Última confirmação (ou quando o primeiro quadro pendente saiu).
+    let mut last_ack = Instant::now();
 
     let first = state.last_frame.lock().unwrap().clone();
     let mut ok = socket.send(Message::Text(current.json.clone())).await.is_ok()
         && socket.send(Message::Text(quality_msg(&quality))).await.is_ok();
     if let (true, Some(f)) = (ok, first) {
         ok = socket.send(Message::Binary(f.to_vec())).await.is_ok();
+        in_flight = 1;
+        last_ack = Instant::now();
     }
     while ok {
         let gap = quality.level().video_gap;
-        let release_at = tokio::time::Instant::from_std(last_video + gap);
+        let full = in_flight >= MAX_IN_FLIGHT;
+        let release_at =
+            tokio::time::Instant::from_std(if full { last_ack + ACK_TIMEOUT } else { last_video + gap });
+        let mut timed_out = false;
         let mut lagged = false;
         // `biased`: som antes de vídeo, para o quadro pesado não atrasar o som.
         let packet: Option<Bytes> = tokio::select! {
@@ -105,6 +129,11 @@ async fn handle(mut socket: WebSocket, state: AppState) {
                 break;
             }
             msg = socket.recv() => match msg {
+                Some(Ok(Message::Text(t))) if t == ACK_MSG => {
+                    in_flight = in_flight.saturating_sub(1);
+                    last_ack = Instant::now();
+                    None
+                }
                 Some(Ok(Message::Text(t))) => {
                     if handle_client_msg(&t, &me, &mut quality, &mut audio_on) {
                         ok = socket.send(Message::Text(quality_msg(&quality))).await.is_ok();
@@ -125,6 +154,14 @@ async fn handle(mut socket: WebSocket, state: AppState) {
                 ok = socket.send(Message::Text(current.json.clone())).await.is_ok();
                 None
             },
+            _ = recover.tick() => {
+                // Com som ligado quem decide é o relatório do navegador (sabe dos engasgos).
+                if !audio_on && quality.report(0) {
+                    log_change(&me, &quality, "subiu");
+                    ok = socket.send(Message::Text(quality_msg(&quality))).await.is_ok();
+                }
+                None
+            },
             r = audio.recv() => match r {
                 Ok(p) if audio_on && p.len() > 1 => {
                     Some(Bytes::from(encoder.encode(TAG_AUDIO, &p[1..], channels, quality.level())))
@@ -137,8 +174,10 @@ async fn handle(mut socket: WebSocket, state: AppState) {
                 Ok(frame) => {
                     if !video.is_empty() {
                         None // já chegou um quadro mais novo: pula este
-                    } else if last_video.elapsed() < gap {
-                        held_video = Some(frame); // conexão fraca: segura e manda daqui a pouco
+                    } else if last_video.elapsed() < gap || in_flight >= MAX_IN_FLIGHT {
+                        // Conexão fraca ou quadros anteriores ainda a caminho: segura o mais
+                        // novo e manda assim que puder.
+                        held_video = Some(frame);
                         None
                     } else {
                         held_video = None;
@@ -148,10 +187,16 @@ async fn handle(mut socket: WebSocket, state: AppState) {
                 Err(RecvError::Lagged(_)) => { lagged = true; None }
                 Err(RecvError::Closed) => break,
             },
-            _ = tokio::time::sleep_until(release_at), if held_video.is_some() => held_video.take(),
+            _ = tokio::time::sleep_until(release_at), if held_video.is_some() => {
+                if full {
+                    in_flight = 0; // confirmações sumiram: não deixa o vídeo parado para sempre
+                    timed_out = true;
+                }
+                held_video.take()
+            },
         };
 
-        if ok && lagged && quality.trouble() {
+        if ok && (lagged || timed_out) && quality.trouble() {
             log_change(&me, &quality, "caiu");
             ok = socket.send(Message::Text(quality_msg(&quality))).await.is_ok();
         }
@@ -161,6 +206,10 @@ async fn handle(mut socket: WebSocket, state: AppState) {
             ok = socket.send(Message::Binary(p.to_vec())).await.is_ok();
             if is_video {
                 last_video = Instant::now();
+                if in_flight == 0 {
+                    last_ack = last_video;
+                }
+                in_flight += 1;
             }
             if ok && t0.elapsed() > SLOW_SEND && quality.trouble() {
                 log_change(&me, &quality, "caiu");

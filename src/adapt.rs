@@ -238,4 +238,15 @@ mod tests {
         assert_eq!(c.index(), START_LEVEL + 1);
         assert!(!c.report(1)); // ainda no intervalo de espera
     }
+
+    #[test]
+    fn controller_climbs_back_after_quiet_period() {
+        let mut c = Controller::default();
+        c.last_change -= DOWN_COOLDOWN;
+        assert!(c.trouble());
+        assert!(!c.report(0)); // acabou de descer: ainda não sobe
+        c.last_change -= UP_AFTER_MIN;
+        assert!(c.report(0));
+        assert_eq!(c.index(), START_LEVEL);
+    }
 }

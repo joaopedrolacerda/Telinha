@@ -132,11 +132,17 @@
   function hideMsg() { msg.hidden = true; }
 
   // ---------- vídeo ----------
+  // Se o navegador nunca terminar de decodificar um quadro (acontece após a GPU ser
+  // reiniciada ou a aba ficar suspensa), o vídeo congelaria até recarregar a página.
+  let decodeStarted = 0, decodeId = 0;
   async function showFrame(buf) {
-    if (decoding) { pendingFrame = buf; return; }   // descarta quadros antigos
+    if (decoding && performance.now() - decodeStarted < 2000) { pendingFrame = buf; return; } // descarta quadros antigos
     decoding = true;
+    decodeStarted = performance.now();
+    const id = ++decodeId;
     try {
       const bmp = await createImageBitmap(new Blob([buf], { type: "image/jpeg" }));
+      if (id !== decodeId) { bmp.close(); return; } // decodificação que travou e voltou tarde
       if (canvas.width !== bmp.width || canvas.height !== bmp.height) {
         canvas.width = bmp.width; canvas.height = bmp.height;
       }
@@ -145,6 +151,7 @@
       frames++;
       hideMsg();
     } catch (e) { /* quadro corrompido: ignora */ }
+    if (id !== decodeId) return;
     decoding = false;
     if (pendingFrame) { const f = pendingFrame; pendingFrame = null; showFrame(f); }
   }
@@ -372,7 +379,12 @@
       }
       const tag = new Uint8Array(ev.data, 0, 1)[0];
       const body = ev.data.slice(1);
-      if (tag === 1) showFrame(body);
+      if (tag === 1) {
+        // Confirma na hora: o servidor só manda poucos quadros sem confirmação, para eles
+        // não se acumularem no caminho quando a internet daqui é mais lenta.
+        if (sock.readyState === WebSocket.OPEN) sock.send('{"t":"a"}');
+        showFrame(body);
+      }
       else if (tag === 2) playAudio(body);
     };
     sock.onerror = () => sock.close();
